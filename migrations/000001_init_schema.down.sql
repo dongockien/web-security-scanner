@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS vulnerabilities;
+
+DROP TABLE IF EXISTS scans;

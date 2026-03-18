@@ -1,0 +1,19 @@
+{
+  "name": "Missing Security Headers",
+  "type": "missing-header",
+  "severity": "low",
+  "checks": {
+    "Strict-Transport-Security": {
+      "cwe": "CWE-319",
+      "evidence": "Missing HSTS Header (Nguy cơ bị tấn công Man-in-the-Middle)"
+    },
+    "X-Frame-Options": {
+      "cwe": "CWE-1021",
+      "evidence": "Missing X-Frame-Options (Nguy cơ bị tấn công Clickjacking)"
+    },
+    "X-Content-Type-Options": {
+      "cwe": "CWE-693",
+      "evidence": "Missing X-Content-Type-Options (Nguy cơ bị MIME Sniffing)"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "SQL Injection",
+  "type": "sql-injection",
+  "cwe": "CWE-89",
+  "severity": "high",
+  "fuzz_params": {
+    "id": "1",
+    "Submit": "Submit",
+    "search": "test"
+  },
+  "payloads": [
+    "'",
+    "''",
+    "`",
+    "\"",
+    "';",
+    "' OR '1'='1",
+    "1' ORDER BY 1--+"
+  ],
+  "signatures": [
+    "SQL syntax",
+    "mysql_fetch_array",
+    "ORA-01756",
+    "PostgreSQL query failed",
+    "SQLite/JDBCDriver",
+    "Unclosed quotation mark after the character string"
+  ]
+}

