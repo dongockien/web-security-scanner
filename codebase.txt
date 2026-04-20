@@ -1,0 +1,4108 @@
+===== ./.env =====
+# Server Config
+SERVER_PORT=8088    
+SERVER_MODE=development
+
+# Database Config
+DB_HOST=127.0.0.1
+DB_PORT=5432
+DB_USER=root
+DB_PASSWORD=secretpassword
+DB_NAME=web_scanner_db
+DB_SSLMODE=disable
+
+# Redis Config
+REDIS_HOST=127.0.0.1
+REDIS_PORT=6379
+REDIS_PASSWORD=secretredis
+
+# Kafka Config
+KAFKA_BROKERS=127.0.0.1:9092
+
+# Worker Pool Config
+WORKER_POOL_SIZE=50
+
+MAX_CONNS_PER_HOST=20===== ./cmd/api/main.go =====
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	"github.com/dongockien/web-security-scanner/internal/core/handler"
+	"github.com/dongockien/web-security-scanner/internal/core/repository"
+	"github.com/dongockien/web-security-scanner/internal/core/service"
+	"github.com/dongockien/web-security-scanner/pkg/auth"
+	"github.com/dongockien/web-security-scanner/pkg/config"
+	"github.com/dongockien/web-security-scanner/pkg/kafka"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/middleware"
+	"github.com/dongockien/web-security-scanner/pkg/postgres"
+	"github.com/dongockien/web-security-scanner/pkg/redis"
+	"github.com/dongockien/web-security-scanner/pkg/websocket"
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.uber.org/zap"
+)
+
+func main() {
+	// 1. Load config
+	cfg, err := config.LoadConfig(".")
+	if err != nil {
+		fmt.Printf("Cannot load config: %v\n", err)
+		return
+	}
+
+	// 2. Init logger
+	logger.InitLogger(cfg.ServerMode)
+	defer logger.Log.Sync()
+
+	logger.Log.Info("Starting Web Security Scanner API...",
+		zap.String("port", cfg.ServerPort),
+		zap.String("mode", cfg.ServerMode),
+	)
+
+	// 3. Connect PostgreSQL
+	db, err := postgres.NewDB(cfg)
+	if err != nil {
+		logger.Log.Fatal("Failed to connect to PostgreSQL", zap.Error(err))
+	}
+	defer db.Close()
+	logger.Log.Info("Successfully connected to PostgreSQL connection pool!")
+
+	if err := redis.InitRedis(cfg); err != nil {
+		logger.Log.Fatal("Failed to connect to Redis for API", zap.Error(err))
+	}
+	defer redis.Close()
+
+	// 4. Connect Kafka Producer
+	producer, err := kafka.NewProducer([]string{cfg.KafkaBrokers})
+	if err != nil {
+		logger.Log.Fatal("Failed to init Kafka Producer", zap.Error(err))
+	}
+	defer producer.Close()
+	logger.Log.Info("Successfully connected to Kafka!")
+
+	// 5. Setup Clean Architecture layers
+	scanRepo := repository.NewScanRepository(db)
+	scanService := service.NewScanService(scanRepo, producer)
+	scanHandler := handler.NewScanHandler(scanService)
+
+	userRepo := repository.NewUserRepository(db)
+	authService := service.NewAuthService(userRepo)
+	authHandler := handler.NewAuthHandler(authService, cfg)
+
+	vulnConsumer, err := kafka.NewConsumer([]string{cfg.KafkaBrokers}, "api-vuln-group")
+	if err != nil {
+		logger.Log.Fatal("Failed to init Kafka Consumer for API", zap.Error(err))
+	}
+	defer vulnConsumer.Close()
+	go func() {
+		logger.Log.Info("API Server đang lắng nghe topic 'vuln-events'...")
+		if err := vulnConsumer.Start(context.Background(), []string{"vuln-events"}, &handler.VulConsumerHandler{}); err != nil {
+			logger.Log.Error("Lỗi Vuln Consumer", zap.Error(err))
+		}
+	}()
+	// 6. Setup Gin Router
+	if cfg.ServerMode == "production" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+	// Thay vì dùng gin.Default() in ra mọi thứ, ta cấu hình bộ lọc Log
+	router := gin.New()
+
+	// Cấu hình bỏ qua không in log cho đường dẫn /metrics
+	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{
+		SkipPaths: []string{"/metrics"},
+	}))
+	router.Use(gin.Recovery())
+	router.Use(middleware.CORS())
+
+	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
+
+	go websocket.GlobalHub.Run()
+
+	v1 := router.Group("/api/v1")
+	{
+		v1.POST("/login", authHandler.Login)
+		scans := v1.Group("/scans")
+		scans.Use(middleware.JWTAuth(cfg.JWTSecret))
+		{
+			scans.POST("", middleware.RateLimit(redis.Client, "5-M"), scanHandler.CreateScan)
+			scans.GET("/:id", scanHandler.GetScan)
+			scans.GET("", scanHandler.GetScans)
+			scans.GET("/:id/summary", scanHandler.GetScanSummary)
+		}
+	}
+	// CỔNG WEBSOCKET BẢO MẬT (Chỉ cho phép kết nối khi có Token hợp lệ)
+	router.GET("/ws", func(c *gin.Context) {
+		tokenString := c.Query("token")
+		if tokenString == "" {
+			logger.Log.Warn("Từ chối kết nối WebSocket: Thiếu token")
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Thiếu token xác thực"})
+			return
+		}
+
+		// Sử dụng package auth để kiểm tra token
+		_, err := auth.ValidateToken(tokenString, cfg.JWTSecret)
+		if err != nil {
+			logger.Log.Warn("Từ chối kết nối WebSocket: Token không hợp lệ", zap.Error(err))
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Token hết hạn hoặc không hợp lệ"})
+			return
+		}
+
+		// Nếu hợp lệ, nâng cấp kết nối lên WebSocket
+		websocket.ServeWS(c)
+	})
+	// 7. Start Server
+	serverAddr := fmt.Sprintf(":%s", cfg.ServerPort)
+	logger.Log.Info("API Server is running", zap.String("address", serverAddr))
+
+	if err := router.Run(serverAddr); err != nil {
+		logger.Log.Fatal("Failed to start server", zap.Error(err))
+	}
+}
+===== ./cmd/worker/main.go =====
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/internal/core/repository"
+	"github.com/dongockien/web-security-scanner/internal/worker"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/dongockien/web-security-scanner/internal/worker/engine"
+	"github.com/dongockien/web-security-scanner/internal/worker/pool"
+	"github.com/dongockien/web-security-scanner/pkg/config"
+	"github.com/dongockien/web-security-scanner/pkg/kafka"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/postgres"
+	"github.com/dongockien/web-security-scanner/pkg/redis"
+	"github.com/dongockien/web-security-scanner/pkg/util"
+	"go.uber.org/zap"
+)
+
+func main() {
+	cfg, err := config.LoadConfig(".")
+	if err != nil {
+		fmt.Printf("Cannot load config: %v\n", err)
+		return
+	}
+	// Khởi tạo Global Connection Pool cho toàn bộ HTTP Client trong App
+	// Tái sử dụng kết nối TCP (Keep-Alive) và kiểm soát luồng động từ Config
+	defaultTransport := http.DefaultTransport.(*http.Transport).Clone()
+
+	// Lấy số liệu từ cấu hình (Nếu quên set thì fallback về 20)
+	maxConns := cfg.MaxConnsPerHost
+	if maxConns <= 0 {
+		maxConns = 20
+	}
+
+	defaultTransport.MaxConnsPerHost = maxConns
+	defaultTransport.MaxIdleConns = 100
+	defaultTransport.MaxIdleConnsPerHost = 100
+
+	http.DefaultTransport = defaultTransport
+
+	logger.InitLogger(cfg.ServerMode)
+	defer logger.Log.Sync()
+	logger.Log.Info("Starting Scan Worker Service...")
+
+	if err := util.LoadUserAgents("configs/user_agents.txt"); err != nil {
+		// Báo lỗi nhẹ (Warn) nhưng vẫn cho chạy tiếp vì đã có Fallback an toàn
+		logger.Log.Warn("Không tìm thấy file user_agents.txt, sẽ dùng UA mặc định", zap.Error(err))
+	}
+	db, err := postgres.NewDB(cfg)
+	if err != nil {
+		logger.Log.Fatal("Failed to connect to PostgreSQL", zap.Error(err))
+	}
+	defer db.Close()
+	// Áp dụng cấu hình này làm mặc định cho toàn bộ ứng dụng
+
+	if err := redis.InitRedis(cfg); err != nil {
+		logger.Log.Fatal("Failed to connect to Redis", zap.Error(err))
+	}
+	defer redis.Close()
+
+	// KHỞI ĐỘNG GLOBAL POOL VỚI SỐ LƯỢNG LUỒNG TỪ CONFIG
+	pool.InitGlobalPool(cfg.WorkerPoolSize)
+
+	producer, err := kafka.NewProducer([]string{cfg.KafkaBrokers})
+	if err != nil {
+		logger.Log.Fatal("Failed to init Kafka Producer", zap.Error(err))
+	}
+	defer producer.Close()
+	// 1. Khởi tạo Repository
+	scanRepo := repository.NewScanRepository(db)
+
+	scanEngine := engine.NewScanEngine(scanRepo, producer)
+	// thêm biến producer vào cho Handler sử dụng
+	scanWorkerHandler := worker.NewScanConsumerHandler(scanEngine, producer)
+
+	consumer, err := kafka.NewConsumer([]string{cfg.KafkaBrokers}, "scan-worker-group")
+	if err != nil {
+		logger.Log.Fatal("Failed to init Kafka Consumer", zap.Error(err))
+	}
+	defer consumer.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigterm := make(chan os.Signal, 1)
+	signal.Notify(sigterm, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		logger.Log.Info("Worker is listening to kafka topic 'scan-jobs'...")
+		if err := consumer.Start(ctx, []string{"scan-jobs"}, scanWorkerHandler); err != nil {
+			logger.Log.Error("Consumer stopped with error", zap.Error(err))
+		}
+	}()
+
+	go func() {
+		http.Handle("/metrics", promhttp.Handler())
+		logger.Log.Info("Metrics của Worker đang chạy trên cổng 2112...")
+		if err := http.ListenAndServe(":2112", nil); err != nil {
+			logger.Log.Fatal("Lỗi server metrics", zap.Error(err))
+		}
+	}()
+	<-sigterm // Chờ tín hiệu tắt máy (Ctrl+C hoặc Docker Stop)
+
+	logger.Log.Info("⚠️ Nhận tín hiệu tắt máy. Đang thực hiện Graceful Shutdown (Chờ tối đa 30s)...")
+	cancel() // 1. Hủy context để Consumer ngừng nhận thêm Job mới
+
+	// 2. Tạo một channel báo hiệu khi Pool đã dọn dẹp xong
+	done := make(chan struct{})
+	go func() {
+		pool.GlobalPool.Stop() // Lệnh này sẽ đứng chờ (Block) cho đến khi tất cả Worker làm xong Job cuối
+		close(done)
+	}()
+
+	// 3. Chờ đợi có kiểm soát (Select timeout)
+	select {
+	case <-done:
+		logger.Log.Info("✅ Toàn bộ tiến trình quét đang chạy đã hoàn tất an toàn. Rút điện!")
+	case <-time.After(30 * time.Second):
+		logger.Log.Warn("🚨 Hết thời gian chờ (30s). Bắt buộc đóng ứng dụng để giải phóng RAM/CPU!")
+	}
+}
+===== ./codebase.txt =====
+===== ./configs/prometheus.yml =====
+global:
+  scrape_interval: 15s # Cứ 15s đi lấy số liệu 1 lần
+
+scrape_configs:
+  - job_name: "api_server"
+    static_configs:
+      - targets: ["host.docker.internal:8088"] # Trỏ vào API của bạn
+
+  - job_name: "worker_server"
+    static_configs:
+      - targets: ["host.docker.internal:2112"] # Trỏ vào Worker của bạn
+===== ./configs/user_agents.txt =====
+Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36
+Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Safari/605.1.15
+Mozilla/5.0 (X11; Linux x86_64; rv:123.0) Gecko/20100101 Firefox/123.0
+Mozilla/5.0 (iPhone; CPU iPhone OS 17_3_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1===== ./docker-compose.yml =====
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: scanner_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: root
+      POSTGRES_PASSWORD: secretpassword
+      POSTGRES_DB: web_scanner_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - scanner_network
+
+  redis:
+    image: redis:7-alpine
+    container_name: scanner_redis
+    restart: always
+    command: redis-server --requirepass secretredis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - scanner_network
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: scanner_zookeeper
+    restart: always
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - scanner_network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: scanner_kafka
+    restart: always
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1 
+    networks:
+      - scanner_network
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: scanner_kafka_ui
+    depends_on:
+      - kafka
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    networks:
+      - scanner_network
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: scanner_prometheus
+    volumes:
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9091:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - scanner_network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: scanner_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    depends_on:
+      - prometheus
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - scanner_network
+  dvwa:
+    image: vulnerables/web-dvwa
+    container_name: dvwa_target
+    restart: always
+    ports:
+      - "9090:80"
+    networks:
+      - scanner_network
+volumes:
+  postgres_data:
+  redis_data:
+  grafana_data:
+
+networks:
+  scanner_network:
+    driver: bridge===== ./go.mod =====
+module github.com/dongockien/web-security-scanner
+
+go 1.24.5
+
+require (
+	github.com/IBM/sarama v1.42.1
+	github.com/getkin/kin-openapi v0.134.0
+	github.com/gin-gonic/gin v1.9.1
+	github.com/gocolly/colly v1.2.0
+	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/google/uuid v1.6.0
+	github.com/gorilla/websocket v1.5.3
+	github.com/jmoiron/sqlx v1.4.0
+	github.com/lib/pq v1.11.2
+	github.com/prometheus/client_golang v1.23.2
+	github.com/redis/go-redis/v9 v9.18.0
+	github.com/spf13/viper v1.21.0
+	github.com/ulule/limiter/v3 v3.11.2
+	go.uber.org/zap v1.27.1
+	golang.org/x/crypto v0.48.0
+	golang.org/x/time v0.5.0
+)
+
+require (
+	github.com/PuerkitoBio/goquery v1.11.0 // indirect
+	github.com/andybalholm/cascadia v1.3.3 // indirect
+	github.com/antchfx/htmlquery v1.3.5 // indirect
+	github.com/antchfx/xmlquery v1.5.0 // indirect
+	github.com/antchfx/xpath v1.3.5 // indirect
+	github.com/beorn7/perks v1.0.1 // indirect
+	github.com/bytedance/sonic v1.9.1 // indirect
+	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/chenzhuoyu/base64x v0.0.0-20221115062448-fe3a3abad311 // indirect
+	github.com/davecgh/go-spew v1.1.1 // indirect
+	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
+	github.com/eapache/go-resiliency v1.4.0 // indirect
+	github.com/eapache/go-xerial-snappy v0.0.0-20230731223053-c322873962e3 // indirect
+	github.com/eapache/queue v1.1.0 // indirect
+	github.com/fsnotify/fsnotify v1.9.0 // indirect
+	github.com/gabriel-vasile/mimetype v1.4.2 // indirect
+	github.com/gin-contrib/sse v0.1.0 // indirect
+	github.com/go-openapi/jsonpointer v0.21.0 // indirect
+	github.com/go-openapi/swag v0.23.0 // indirect
+	github.com/go-playground/locales v0.14.1 // indirect
+	github.com/go-playground/universal-translator v0.18.1 // indirect
+	github.com/go-playground/validator/v10 v10.14.0 // indirect
+	github.com/go-viper/mapstructure/v2 v2.4.0 // indirect
+	github.com/gobwas/glob v0.2.3 // indirect
+	github.com/goccy/go-json v0.10.2 // indirect
+	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
+	github.com/golang/protobuf v1.5.4 // indirect
+	github.com/golang/snappy v0.0.4 // indirect
+	github.com/hashicorp/errwrap v1.0.0 // indirect
+	github.com/hashicorp/go-multierror v1.1.1 // indirect
+	github.com/hashicorp/go-uuid v1.0.3 // indirect
+	github.com/jcmturner/aescts/v2 v2.0.0 // indirect
+	github.com/jcmturner/dnsutils/v2 v2.0.0 // indirect
+	github.com/jcmturner/gofork v1.7.6 // indirect
+	github.com/jcmturner/gokrb5/v8 v8.4.4 // indirect
+	github.com/jcmturner/rpc/v2 v2.0.3 // indirect
+	github.com/josharian/intern v1.0.0 // indirect
+	github.com/json-iterator/go v1.1.12 // indirect
+	github.com/kennygrant/sanitize v1.2.4 // indirect
+	github.com/klauspost/compress v1.18.0 // indirect
+	github.com/klauspost/cpuid/v2 v2.2.4 // indirect
+	github.com/leodido/go-urn v1.2.4 // indirect
+	github.com/mailru/easyjson v0.7.7 // indirect
+	github.com/mattn/go-isatty v0.0.19 // indirect
+	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
+	github.com/modern-go/reflect2 v1.0.2 // indirect
+	github.com/mohae/deepcopy v0.0.0-20170929034955-c48cc78d4826 // indirect
+	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
+	github.com/oasdiff/yaml v0.0.0-20260313112342-a3ea61cb4d4c // indirect
+	github.com/oasdiff/yaml3 v0.0.0-20260224194419-61cd415a242b // indirect
+	github.com/pelletier/go-toml/v2 v2.2.4 // indirect
+	github.com/perimeterx/marshmallow v1.1.5 // indirect
+	github.com/pierrec/lz4/v4 v4.1.18 // indirect
+	github.com/pkg/errors v0.9.1 // indirect
+	github.com/prometheus/client_model v0.6.2 // indirect
+	github.com/prometheus/common v0.66.1 // indirect
+	github.com/prometheus/procfs v0.16.1 // indirect
+	github.com/rcrowley/go-metrics v0.0.0-20201227073835-cf1acfcdf475 // indirect
+	github.com/sagikazarmark/locafero v0.11.0 // indirect
+	github.com/saintfish/chardet v0.0.0-20230101081208-5e3ef4b5456d // indirect
+	github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8 // indirect
+	github.com/spf13/afero v1.15.0 // indirect
+	github.com/spf13/cast v1.10.0 // indirect
+	github.com/spf13/pflag v1.0.10 // indirect
+	github.com/subosito/gotenv v1.6.0 // indirect
+	github.com/temoto/robotstxt v1.1.2 // indirect
+	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
+	github.com/ugorji/go/codec v1.2.11 // indirect
+	github.com/woodsbury/decimal128 v1.3.0 // indirect
+	go.uber.org/atomic v1.11.0 // indirect
+	go.uber.org/multierr v1.10.0 // indirect
+	go.yaml.in/yaml/v2 v2.4.2 // indirect
+	go.yaml.in/yaml/v3 v3.0.4 // indirect
+	golang.org/x/arch v0.3.0 // indirect
+	golang.org/x/net v0.49.0 // indirect
+	golang.org/x/sys v0.41.0 // indirect
+	golang.org/x/text v0.34.0 // indirect
+	google.golang.org/appengine v1.6.8 // indirect
+	google.golang.org/protobuf v1.36.10 // indirect
+	gopkg.in/yaml.v3 v3.0.1 // indirect
+)
+===== ./go.sum =====
+filippo.io/edwards25519 v1.1.0 h1:FNf4tywRC1HmFuKW5xopWpigGjJKiJSV0Cqo0cJWDaA=
+filippo.io/edwards25519 v1.1.0/go.mod h1:BxyFTGdWcka3PhytdK4V28tE5sGfRvvvRV7EaN4VDT4=
+github.com/IBM/sarama v1.42.1 h1:wugyWa15TDEHh2kvq2gAy1IHLjEjuYOYgXz/ruC/OSQ=
+github.com/IBM/sarama v1.42.1/go.mod h1:Xxho9HkHd4K/MDUo/T/sOqwtX/17D33++E9Wib6hUdQ=
+github.com/PuerkitoBio/goquery v1.11.0 h1:jZ7pwMQXIITcUXNH83LLk+txlaEy6NVOfTuP43xxfqw=
+github.com/PuerkitoBio/goquery v1.11.0/go.mod h1:wQHgxUOU3JGuj3oD/QFfxUdlzW6xPHfqyHre6VMY4DQ=
+github.com/andybalholm/cascadia v1.3.3 h1:AG2YHrzJIm4BZ19iwJ/DAua6Btl3IwJX+VI4kktS1LM=
+github.com/andybalholm/cascadia v1.3.3/go.mod h1:xNd9bqTn98Ln4DwST8/nG+H0yuB8Hmgu1YHNnWw0GeA=
+github.com/antchfx/htmlquery v1.3.5 h1:aYthDDClnG2a2xePf6tys/UyyM/kRcsFRm+ifhFKoU0=
+github.com/antchfx/htmlquery v1.3.5/go.mod h1:5oyIPIa3ovYGtLqMPNjBF2Uf25NPCKsMjCnQ8lvjaoA=
+github.com/antchfx/xmlquery v1.5.0 h1:uAi+mO40ZWfyU6mlUBxRVvL6uBNZ6LMU4M3+mQIBV4c=
+github.com/antchfx/xmlquery v1.5.0/go.mod h1:lJfWRXzYMK1ss32zm1GQV3gMIW/HFey3xDZmkP1SuNc=
+github.com/antchfx/xpath v1.3.5 h1:PqbXLC3TkfeZyakF5eeh3NTWEbYl4VHNVeufANzDbKQ=
+github.com/antchfx/xpath v1.3.5/go.mod h1:i54GszH55fYfBmoZXapTHN8T8tkcHfRgLyVwwqzXNcs=
+github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
+github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
+github.com/bsm/ginkgo/v2 v2.12.0 h1:Ny8MWAHyOepLGlLKYmXG4IEkioBysk6GpaRTLC8zwWs=
+github.com/bsm/ginkgo/v2 v2.12.0/go.mod h1:SwYbGRRDovPVboqFv0tPTcG1sN61LM1Z4ARdbAV9g4c=
+github.com/bsm/gomega v1.27.10 h1:yeMWxP2pV2fG3FgAODIY8EiRE3dy0aeFYt4l7wh6yKA=
+github.com/bsm/gomega v1.27.10/go.mod h1:JyEr/xRbxbtgWNi8tIEVPUYZ5Dzef52k01W3YH0H+O0=
+github.com/bytedance/sonic v1.5.0/go.mod h1:ED5hyg4y6t3/9Ku1R6dU/4KyJ48DZ4jPhfY1O2AihPM=
+github.com/bytedance/sonic v1.9.1 h1:6iJ6NqdoxCDr6mbY8h18oSO+cShGSMRGCEo7F2h0x8s=
+github.com/bytedance/sonic v1.9.1/go.mod h1:i736AoUSYt75HyZLoJW9ERYxcy6eaN6h4BZXU064P/U=
+github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
+github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
+github.com/chenzhuoyu/base64x v0.0.0-20211019084208-fb5309c8db06/go.mod h1:DH46F32mSOjUmXrMHnKwZdA8wcEefY7UVqBKYGjpdQY=
+github.com/chenzhuoyu/base64x v0.0.0-20221115062448-fe3a3abad311 h1:qSGYFH7+jGhDF8vLC+iwCD4WpbV1EBDSzWkJODFLams=
+github.com/chenzhuoyu/base64x v0.0.0-20221115062448-fe3a3abad311/go.mod h1:b583jCggY9gE99b6G5LEC39OIiVsWj+R97kbl5odCEk=
+github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
+github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f h1:lO4WD4F/rVNCu3HqELle0jiPLLBs70cWOduZpkS1E78=
+github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f/go.mod h1:cuUVRXasLTGF7a8hSLbxyZXjz+1KgoB3wDUb6vlszIc=
+github.com/eapache/go-resiliency v1.4.0 h1:3OK9bWpPk5q6pbFAaYSEwD9CLUSHG8bnZuqX2yMt3B0=
+github.com/eapache/go-resiliency v1.4.0/go.mod h1:5yPzW0MIvSe0JDsv0v+DvcjEv2FyD6iZYSs1ZI+iQho=
+github.com/eapache/go-xerial-snappy v0.0.0-20230731223053-c322873962e3 h1:Oy0F4ALJ04o5Qqpdz8XLIpNA3WM/iSIXqxtqo7UGVws=
+github.com/eapache/go-xerial-snappy v0.0.0-20230731223053-c322873962e3/go.mod h1:YvSRo5mw33fLEx1+DlK6L2VV43tJt5Eyel9n9XBcR+0=
+github.com/eapache/queue v1.1.0 h1:YOEu7KNc61ntiQlcEeUIoDTJ2o8mQznoNvUhiigpIqc=
+github.com/eapache/queue v1.1.0/go.mod h1:6eCeP0CKFpHLu8blIFXhExK/dRa7WDZfr6jVFPTqq+I=
+github.com/fortytw2/leaktest v1.3.0 h1:u8491cBMTQ8ft8aeV+adlcytMZylmA5nnwwkRZjI8vw=
+github.com/fortytw2/leaktest v1.3.0/go.mod h1:jDsjWgpAGjm2CA7WthBh/CdZYEPF31XHquHwclZch5g=
+github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHkI4W8=
+github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7zb5vbUoiM6w0=
+github.com/fsnotify/fsnotify v1.9.0 h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=
+github.com/fsnotify/fsnotify v1.9.0/go.mod h1:8jBTzvmWwFyi3Pb8djgCCO5IBqzKJ/Jwo8TRcHyHii0=
+github.com/gabriel-vasile/mimetype v1.4.2 h1:w5qFW6JKBz9Y393Y4q372O9A7cUSequkh1Q7OhCmWKU=
+github.com/gabriel-vasile/mimetype v1.4.2/go.mod h1:zApsH/mKG4w07erKIaJPFiX0Tsq9BFQgN3qGY5GnNgA=
+github.com/getkin/kin-openapi v0.134.0 h1:/L5+1+kfe6dXh8Ot/wqiTgUkjOIEJiC0bbYVziHB8rU=
+github.com/getkin/kin-openapi v0.134.0/go.mod h1:wK6ZLG/VgoETO9pcLJ/VmAtIcl/DNlMayNTb716EUxE=
+github.com/gin-contrib/sse v0.1.0 h1:Y/yl/+YNO8GZSjAhjMsSuLt29uWRFHdHYUb5lYOV9qE=
+github.com/gin-contrib/sse v0.1.0/go.mod h1:RHrZQHXnP2xjPF+u1gW/2HnVO7nvIa9PG3Gm+fLHvGI=
+github.com/gin-gonic/gin v1.9.1 h1:4idEAncQnU5cB7BeOkPtxjfCSye0AAm1R0RVIqJ+Jmg=
+github.com/gin-gonic/gin v1.9.1/go.mod h1:hPrL7YrpYKXt5YId3A/Tnip5kqbEAP+KLuI3SUcPTeU=
+github.com/go-openapi/jsonpointer v0.21.0 h1:YgdVicSA9vH5RiHs9TZW5oyafXZFc6+2Vc1rr/O9oNQ=
+github.com/go-openapi/jsonpointer v0.21.0/go.mod h1:IUyH9l/+uyhIYQ/PXVA41Rexl+kOkAPDdXEYns6fzUY=
+github.com/go-openapi/swag v0.23.0 h1:vsEVJDUo2hPJ2tu0/Xc+4noaxyEffXNIs3cOULZ+GrE=
+github.com/go-openapi/swag v0.23.0/go.mod h1:esZ8ITTYEsH1V2trKHjAN8Ai7xHb8RV+YSZ577vPjgQ=
+github.com/go-playground/assert/v2 v2.2.0 h1:JvknZsQTYeFEAhQwI4qEt9cyV5ONwRHC+lYKSsYSR8s=
+github.com/go-playground/assert/v2 v2.2.0/go.mod h1:VDjEfimB/XKnb+ZQfWdccd7VUvScMdVu0Titje2rxJ4=
+github.com/go-playground/locales v0.14.1 h1:EWaQ/wswjilfKLTECiXz7Rh+3BjFhfDFKv/oXslEjJA=
+github.com/go-playground/locales v0.14.1/go.mod h1:hxrqLVvrK65+Rwrd5Fc6F2O76J/NuW9t0sjnWqG1slY=
+github.com/go-playground/universal-translator v0.18.1 h1:Bcnm0ZwsGyWbCzImXv+pAJnYK9S473LQFuzCbDbfSFY=
+github.com/go-playground/universal-translator v0.18.1/go.mod h1:xekY+UJKNuX9WP91TpwSH2VMlDf28Uj24BCp08ZFTUY=
+github.com/go-playground/validator/v10 v10.14.0 h1:vgvQWe3XCz3gIeFDm/HnTIbj6UGmg/+t63MyGU2n5js=
+github.com/go-playground/validator/v10 v10.14.0/go.mod h1:9iXMNT7sEkjXb0I+enO7QXmzG6QCsPWY4zveKFVRSyU=
+github.com/go-sql-driver/mysql v1.8.1 h1:LedoTUt/eveggdHS9qUFC1EFSa8bU2+1pZjSRpvNJ1Y=
+github.com/go-sql-driver/mysql v1.8.1/go.mod h1:wEBSXgmK//2ZFJyE+qWnIsVGmvmEKlqwuVSjsCm7DZg=
+github.com/go-test/deep v1.0.8 h1:TDsG77qcSprGbC6vTN8OuXp5g+J+b5Pcguhf7Zt61VM=
+github.com/go-test/deep v1.0.8/go.mod h1:5C2ZWiW0ErCdrYzpqxLbTX7MG14M9iiw8DgHncVwcsE=
+github.com/go-viper/mapstructure/v2 v2.4.0 h1:EBsztssimR/CONLSZZ04E8qAkxNYq4Qp9LvH92wZUgs=
+github.com/go-viper/mapstructure/v2 v2.4.0/go.mod h1:oJDH3BJKyqBA2TXFhDsKDGDTlndYOZ6rGS0BRZIxGhM=
+github.com/gobwas/glob v0.2.3 h1:A4xDbljILXROh+kObIiy5kIaPYD8e96x1tgBhUI5J+Y=
+github.com/gobwas/glob v0.2.3/go.mod h1:d3Ez4x06l9bZtSvzIay5+Yzi0fmZzPgnTbPcKjJAkT8=
+github.com/goccy/go-json v0.10.2 h1:CrxCmQqYDkv1z7lO7Wbh2HN93uovUHgrECaO5ZrCXAU=
+github.com/goccy/go-json v0.10.2/go.mod h1:6MelG93GURQebXPDq3khkgXZkazVtN9CRI+MGFi0w8I=
+github.com/gocolly/colly v1.2.0 h1:qRz9YAn8FIH0qzgNUw+HT9UN7wm1oF9OBAilwEWpyrI=
+github.com/gocolly/colly v1.2.0/go.mod h1:Hof5T3ZswNVsOHYmba1u03W65HDWgpV5HifSuueE0EA=
+github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
+github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
+github.com/golang/groupcache v0.0.0-20210331224755-41bb18bfe9da/go.mod h1:cIg4eruTrX1D+g88fzRXU5OdNfaM+9IcxsU14FzY7Hc=
+github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 h1:f+oWsMOmNPc8JmEHVZIycC7hBoQxHH9pNKQORJNozsQ=
+github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8/go.mod h1:wcDNUvekVysuuOpQKo3191zZyTpiI6se1N1ULghS0sw=
+github.com/golang/protobuf v1.5.0/go.mod h1:FsONVRAS9T7sI+LIUmWTfcYkHO4aIWwzhcaSAoJOfIk=
+github.com/golang/protobuf v1.5.2/go.mod h1:XVQd3VNwM+JqD3oG2Ue2ip4fOMUkwXdXDdiuN0vRsmY=
+github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
+github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
+github.com/golang/snappy v0.0.4 h1:yAGX7huGHXlcLOEtBnF4w7FQwA26wojNCwOYAEhLjQM=
+github.com/golang/snappy v0.0.4/go.mod h1:/XxbfmMg8lxefKM7IXC3fBNl/7bRcc72aCRzEWrmP2Q=
+github.com/google/go-cmp v0.5.5/go.mod h1:v8dTdLbMG2kIc/vJvl+f65V22dbkXbowE6jgT/gNBxE=
+github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
+github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
+github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
+github.com/google/gofuzz v1.0.0/go.mod h1:dBl0BpW6vV/+mYPU4Po3pmUjxk6FQPldtuIdl/M65Eg=
+github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
+github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+github.com/gorilla/securecookie v1.1.1/go.mod h1:ra0sb63/xPlUeL+yeDciTfxMRAA+MP+HVt/4epWDjd4=
+github.com/gorilla/sessions v1.2.1/go.mod h1:dk2InVEVJ0sfLlnXv9EAgkf6ecYs/i80K/zI+bUmuGM=
+github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
+github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
+github.com/hashicorp/errwrap v1.0.0 h1:hLrqtEDnRye3+sgx6z4qVLNuviH3MR5aQ0ykNJa/UYA=
+github.com/hashicorp/errwrap v1.0.0/go.mod h1:YH+1FKiLXxHSkmPseP+kNlulaMuP3n2brvKWEqk/Jc4=
+github.com/hashicorp/go-multierror v1.1.1 h1:H5DkEtf6CXdFp0N0Em5UCwQpXMWke8IA0+lD48awMYo=
+github.com/hashicorp/go-multierror v1.1.1/go.mod h1:iw975J/qwKPdAO1clOe2L8331t/9/fmwbPZ6JB6eMoM=
+github.com/hashicorp/go-uuid v1.0.2/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/bN7x4byOro=
+github.com/hashicorp/go-uuid v1.0.3 h1:2gKiV6YVmrJ1i2CKKa9obLvRieoRGviZFL26PcT/Co8=
+github.com/hashicorp/go-uuid v1.0.3/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/bN7x4byOro=
+github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=
+github.com/jcmturner/aescts/v2 v2.0.0/go.mod h1:AiaICIRyfYg35RUkr8yESTqvSy7csK90qZ5xfvvsoNs=
+github.com/jcmturner/dnsutils/v2 v2.0.0 h1:lltnkeZGL0wILNvrNiVCR6Ro5PGU/SeBvVO/8c/iPbo=
+github.com/jcmturner/dnsutils/v2 v2.0.0/go.mod h1:b0TnjGOvI/n42bZa+hmXL+kFJZsFT7G4t3HTlQ184QM=
+github.com/jcmturner/gofork v1.7.6 h1:QH0l3hzAU1tfT3rZCnW5zXl+orbkNMMRGJfdJjHVETg=
+github.com/jcmturner/gofork v1.7.6/go.mod h1:1622LH6i/EZqLloHfE7IeZ0uEJwMSUyQ/nDd82IeqRo=
+github.com/jcmturner/goidentity/v6 v6.0.1 h1:VKnZd2oEIMorCTsFBnJWbExfNN7yZr3EhJAxwOkZg6o=
+github.com/jcmturner/goidentity/v6 v6.0.1/go.mod h1:X1YW3bgtvwAXju7V3LCIMpY0Gbxyjn/mY9zx4tFonSg=
+github.com/jcmturner/gokrb5/v8 v8.4.4 h1:x1Sv4HaTpepFkXbt2IkL29DXRf8sOfZXo8eRKh687T8=
+github.com/jcmturner/gokrb5/v8 v8.4.4/go.mod h1:1btQEpgT6k+unzCwX1KdWMEwPPkkgBtP+F6aCACiMrs=
+github.com/jcmturner/rpc/v2 v2.0.3 h1:7FXXj8Ti1IaVFpSAziCZWNzbNuZmnvw/i6CqLNdWfZY=
+github.com/jcmturner/rpc/v2 v2.0.3/go.mod h1:VUJYCIDm3PVOEHw8sgt091/20OJjskO/YJki3ELg/Hc=
+github.com/jmoiron/sqlx v1.4.0 h1:1PLqN7S1UYp5t4SrVVnt4nUVNemrDAtxlulVe+Qgm3o=
+github.com/jmoiron/sqlx v1.4.0/go.mod h1:ZrZ7UsYB/weZdl2Bxg6jCRO9c3YHl8r3ahlKmRT4JLY=
+github.com/josharian/intern v1.0.0 h1:vlS4z54oSdjm0bgjRigI+G1HpF+tI+9rE5LLzOg8HmY=
+github.com/josharian/intern v1.0.0/go.mod h1:5DoeVV0s6jJacbCEi61lwdGj/aVlrQvzHFFd8Hwg//Y=
+github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=
+github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
+github.com/kennygrant/sanitize v1.2.4 h1:gN25/otpP5vAsO2djbMhF/LQX6R7+O1TB4yv8NzpJ3o=
+github.com/kennygrant/sanitize v1.2.4/go.mod h1:LGsjYYtgxbetdg5owWB2mpgUL6e2nfw2eObZ0u0qvak=
+github.com/klauspost/compress v1.18.0 h1:c/Cqfb0r+Yi+JtIEq73FWXVkRonBlf0CRNYc8Zttxdo=
+github.com/klauspost/compress v1.18.0/go.mod h1:2Pp+KzxcywXVXMr50+X0Q/Lsb43OQHYWRCY2AiWywWQ=
+github.com/klauspost/cpuid/v2 v2.0.9/go.mod h1:FInQzS24/EEf25PyTYn52gqo7WaD8xa0213Md/qVLRg=
+github.com/klauspost/cpuid/v2 v2.2.4 h1:acbojRNwl3o09bUq+yDCtZFc1aiwaAAxtcn8YkZXnvk=
+github.com/klauspost/cpuid/v2 v2.2.4/go.mod h1:RVVoqg1df56z8g3pUjL/3lE5UfnlrJX8tyFgg4nqhuY=
+github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
+github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
+github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=
+github.com/kr/text v0.2.0/go.mod h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=
+github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0SNc=
+github.com/kylelemons/godebug v1.1.0/go.mod h1:9/0rRGxNHcop5bhtWyNeEfOS8JIWk580+fNqagV/RAw=
+github.com/leodido/go-urn v1.2.4 h1:XlAE/cm/ms7TE/VMVoduSpNBoyc2dOxHs5MZSwAN63Q=
+github.com/leodido/go-urn v1.2.4/go.mod h1:7ZrI8mTSeBSHl/UaRyKQW1qZeMgak41ANeCNaVckg+4=
+github.com/lib/pq v1.10.9/go.mod h1:AlVN5x4E4T544tWzH6hKfbfQvm3HdbOxrmggDNAPY9o=
+github.com/lib/pq v1.11.2 h1:x6gxUeu39V0BHZiugWe8LXZYZ+Utk7hSJGThs8sdzfs=
+github.com/lib/pq v1.11.2/go.mod h1:/p+8NSbOcwzAEI7wiMXFlgydTwcgTr3OSKMsD2BitpA=
+github.com/mailru/easyjson v0.7.7 h1:UGYAvKxe3sBsEDzO8ZeWOSlIQfWFlxbzLZe7hwFURr0=
+github.com/mailru/easyjson v0.7.7/go.mod h1:xzfreul335JAWq5oZzymOObrkdz5UnU4kGfJJLY9Nlc=
+github.com/mattn/go-isatty v0.0.19 h1:JITubQf0MOLdlGRuRq+jtsDlekdYPia9ZFsB8h/APPA=
+github.com/mattn/go-isatty v0.0.19/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D7dTCTo3Y=
+github.com/mattn/go-sqlite3 v1.14.22 h1:2gZY6PC6kBnID23Tichd1K+Z0oS6nE/XwU+Vz/5o4kU=
+github.com/mattn/go-sqlite3 v1.14.22/go.mod h1:Uh1q+B4BYcTPb+yiD3kU8Ct7aC0hY9fxUwlHK0RXw+Y=
+github.com/modern-go/concurrent v0.0.0-20180228061459-e0a39a4cb421/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=
+github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd h1:TRLaZ9cD/w8PVh93nsPXa1VrQ6jlwL5oN8l14QlcNfg=
+github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=
+github.com/modern-go/reflect2 v1.0.2 h1:xBagoLtFs94CBntxluKeaWgTMpvLxC4ur3nMaC9Gz0M=
+github.com/modern-go/reflect2 v1.0.2/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=
+github.com/mohae/deepcopy v0.0.0-20170929034955-c48cc78d4826 h1:RWengNIwukTxcDr9M+97sNutRR1RKhG96O6jWumTTnw=
+github.com/mohae/deepcopy v0.0.0-20170929034955-c48cc78d4826/go.mod h1:TaXosZuwdSHYgviHp1DAtfrULt5eUgsSMsZf+YrPgl8=
+github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
+github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
+github.com/oasdiff/yaml v0.0.0-20260313112342-a3ea61cb4d4c h1:7ACFcSaQsrWtrH4WHHfUqE1C+f8r2uv8KGaW0jTNjus=
+github.com/oasdiff/yaml v0.0.0-20260313112342-a3ea61cb4d4c/go.mod h1:JKox4Gszkxt57kj27u7rvi7IFoIULvCZHUsBTUmQM/s=
+github.com/oasdiff/yaml3 v0.0.0-20260224194419-61cd415a242b h1:vivRhVUAa9t1q0Db4ZmezBP8pWQWnXHFokZj0AOea2g=
+github.com/oasdiff/yaml3 v0.0.0-20260224194419-61cd415a242b/go.mod h1:y5+oSEHCPT/DGrS++Wc/479ERge0zTFxaF8PbGKcg2o=
+github.com/pelletier/go-toml/v2 v2.2.4 h1:mye9XuhQ6gvn5h28+VilKrrPoQVanw5PMw/TB0t5Ec4=
+github.com/pelletier/go-toml/v2 v2.2.4/go.mod h1:2gIqNv+qfxSVS7cM2xJQKtLSTLUE9V8t9Stt+h56mCY=
+github.com/perimeterx/marshmallow v1.1.5 h1:a2LALqQ1BlHM8PZblsDdidgv1mWi1DgC2UmX50IvK2s=
+github.com/perimeterx/marshmallow v1.1.5/go.mod h1:dsXbUu8CRzfYP5a87xpp0xq9S3u0Vchtcl8we9tYaXw=
+github.com/pierrec/lz4/v4 v4.1.18 h1:xaKrnTkyoqfh1YItXl56+6KJNVYWlEEPuAQW9xsplYQ=
+github.com/pierrec/lz4/v4 v4.1.18/go.mod h1:gZWDp/Ze/IJXGXf23ltt2EXimqmTUXEy0GFuRQyBid4=
+github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=
+github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=
+github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
+github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+github.com/prometheus/client_golang v1.23.2 h1:Je96obch5RDVy3FDMndoUsjAhG5Edi49h0RJWRi/o0o=
+github.com/prometheus/client_golang v1.23.2/go.mod h1:Tb1a6LWHB3/SPIzCoaDXI4I8UHKeFTEQ1YCr+0Gyqmg=
+github.com/prometheus/client_model v0.6.2 h1:oBsgwpGs7iVziMvrGhE53c/GrLUsZdHnqNwqPLxwZyk=
+github.com/prometheus/client_model v0.6.2/go.mod h1:y3m2F6Gdpfy6Ut/GBsUqTWZqCUvMVzSfMLjcu6wAwpE=
+github.com/prometheus/common v0.66.1 h1:h5E0h5/Y8niHc5DlaLlWLArTQI7tMrsfQjHV+d9ZoGs=
+github.com/prometheus/common v0.66.1/go.mod h1:gcaUsgf3KfRSwHY4dIMXLPV0K/Wg1oZ8+SbZk/HH/dA=
+github.com/prometheus/procfs v0.16.1 h1:hZ15bTNuirocR6u0JZ6BAHHmwS1p8B4P6MRqxtzMyRg=
+github.com/prometheus/procfs v0.16.1/go.mod h1:teAbpZRB1iIAJYREa1LsoWUXykVXA1KlTmWl8x/U+Is=
+github.com/rcrowley/go-metrics v0.0.0-20201227073835-cf1acfcdf475 h1:N/ElC8H3+5XpJzTSTfLsJV/mx9Q9g7kxmchpfZyxgzM=
+github.com/rcrowley/go-metrics v0.0.0-20201227073835-cf1acfcdf475/go.mod h1:bCqnVzQkZxMG4s8nGwiZ5l3QUCyqpo9Y+/ZMZ9VjZe4=
+github.com/redis/go-redis/v9 v9.18.0 h1:pMkxYPkEbMPwRdenAzUNyFNrDgHx9U+DrBabWNfSRQs=
+github.com/redis/go-redis/v9 v9.18.0/go.mod h1:k3ufPphLU5YXwNTUcCRXGxUoF1fqxnhFQmscfkCoDA0=
+github.com/rogpeppe/go-internal v1.12.0 h1:exVL4IDcn6na9z1rAb56Vxr+CgyK3nn3O+epU5NdKM8=
+github.com/rogpeppe/go-internal v1.12.0/go.mod h1:E+RYuTGaKKdloAfM02xzb0FW3Paa99yedzYV+kq4uf4=
+github.com/sagikazarmark/locafero v0.11.0 h1:1iurJgmM9G3PA/I+wWYIOw/5SyBtxapeHDcg+AAIFXc=
+github.com/sagikazarmark/locafero v0.11.0/go.mod h1:nVIGvgyzw595SUSUE6tvCp3YYTeHs15MvlmU87WwIik=
+github.com/saintfish/chardet v0.0.0-20230101081208-5e3ef4b5456d h1:hrujxIzL1woJ7AwssoOcM/tq5JjjG2yYOc8odClEiXA=
+github.com/saintfish/chardet v0.0.0-20230101081208-5e3ef4b5456d/go.mod h1:uugorj2VCxiV1x+LzaIdVa9b4S4qGAcH6cbhh4qVxOU=
+github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8 h1:+jumHNA0Wrelhe64i8F6HNlS8pkoyMv5sreGx2Ry5Rw=
+github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8/go.mod h1:3n1Cwaq1E1/1lhQhtRK2ts/ZwZEhjcQeJQ1RuC6Q/8U=
+github.com/spf13/afero v1.15.0 h1:b/YBCLWAJdFWJTN9cLhiXXcD7mzKn9Dm86dNnfyQw1I=
+github.com/spf13/afero v1.15.0/go.mod h1:NC2ByUVxtQs4b3sIUphxK0NioZnmxgyCrfzeuq8lxMg=
+github.com/spf13/cast v1.10.0 h1:h2x0u2shc1QuLHfxi+cTJvs30+ZAHOGRic8uyGTDWxY=
+github.com/spf13/cast v1.10.0/go.mod h1:jNfB8QC9IA6ZuY2ZjDp0KtFO2LZZlg4S/7bzP6qqeHo=
+github.com/spf13/pflag v1.0.10 h1:4EBh2KAYBwaONj6b2Ye1GiHfwjqyROoF4RwYO+vPwFk=
+github.com/spf13/pflag v1.0.10/go.mod h1:McXfInJRrz4CZXVZOBLb0bTZqETkiAhM9Iw0y3An2Bg=
+github.com/spf13/viper v1.21.0 h1:x5S+0EU27Lbphp4UKm1C+1oQO+rKx36vfCoaVebLFSU=
+github.com/spf13/viper v1.21.0/go.mod h1:P0lhsswPGWD/1lZJ9ny3fYnVqxiegrlNrEmgLjbTCAY=
+github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
+github.com/stretchr/objx v0.4.0/go.mod h1:YvHI0jy2hoMjB+UWwv71VJQ9isScKT/TqJzVSSt89Yw=
+github.com/stretchr/objx v0.5.0/go.mod h1:Yh+to48EsGEfYuaHDzXPcE3xhTkx73EhmCGUpEOglKo=
+github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=
+github.com/stretchr/testify v1.4.0/go.mod h1:j7eGeouHqKxXV5pUuKE4zz7dFj8WfuZ+81PSLYec5m4=
+github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
+github.com/stretchr/testify v1.7.1/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
+github.com/stretchr/testify v1.8.0/go.mod h1:yNjHg4UonilssWZ8iaSj1OCr/vHnekPRkoO+kdMU+MU=
+github.com/stretchr/testify v1.8.1/go.mod h1:w2LPCIKwWwSfY2zedu0+kehJoqGctiVI29o6fzry7u4=
+github.com/stretchr/testify v1.8.2/go.mod h1:w2LPCIKwWwSfY2zedu0+kehJoqGctiVI29o6fzry7u4=
+github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
+github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
+github.com/subosito/gotenv v1.6.0 h1:9NlTDc1FTs4qu0DDq7AEtTPNw6SVm7uBMsUCUjABIf8=
+github.com/subosito/gotenv v1.6.0/go.mod h1:Dk4QP5c2W3ibzajGcXpNraDfq2IrhjMIvMSWPKKo0FU=
+github.com/temoto/robotstxt v1.1.2 h1:W2pOjSJ6SWvldyEuiFXNxz3xZ8aiWX5LbfDiOFd7Fxg=
+github.com/temoto/robotstxt v1.1.2/go.mod h1:+1AmkuG3IYkh1kv0d2qEB9Le88ehNO0zwOr3ujewlOo=
+github.com/twitchyliquid64/golang-asm v0.15.1 h1:SU5vSMR7hnwNxj24w34ZyCi/FmDZTkS4MhqMhdFk5YI=
+github.com/twitchyliquid64/golang-asm v0.15.1/go.mod h1:a1lVb/DtPvCB8fslRZhAngC2+aY1QWCk3Cedj/Gdt08=
+github.com/ugorji/go/codec v1.2.11 h1:BMaWp1Bb6fHwEtbplGBGJ498wD+LKlNSl25MjdZY4dU=
+github.com/ugorji/go/codec v1.2.11/go.mod h1:UNopzCgEMSXjBc6AOMqYvWC1ktqTAfzJZUZgYf6w6lg=
+github.com/ulule/limiter/v3 v3.11.2 h1:P4yOrxoEMJbOTfRJR2OzjL90oflzYPPmWg+dvwN2tHA=
+github.com/ulule/limiter/v3 v3.11.2/go.mod h1:QG5GnFOCV+k7lrL5Y8kgEeeflPH3+Cviqlqa8SVSQxI=
+github.com/woodsbury/decimal128 v1.3.0 h1:8pffMNWIlC0O5vbyHWFZAt5yWvWcrHA+3ovIIjVWss0=
+github.com/woodsbury/decimal128 v1.3.0/go.mod h1:C5UTmyTjW3JftjUFzOVhC20BEQa2a4ZKOB5I6Zjb+ds=
+github.com/yuin/goldmark v1.4.13/go.mod h1:6yULJ656Px+3vBD8DxQVa3kxgyrAnzto9xy5taEt/CY=
+github.com/zeebo/xxh3 v1.0.2 h1:xZmwmqxHZA8AI603jOQ0tMqmBr9lPeFwGg6d+xy9DC0=
+github.com/zeebo/xxh3 v1.0.2/go.mod h1:5NWz9Sef7zIDm2JHfFlcQvNekmcEl9ekUZQQKCYaDcA=
+go.uber.org/atomic v1.11.0 h1:ZvwS0R+56ePWxUNi+Atn9dWONBPp/AUETXlHW0DxSjE=
+go.uber.org/atomic v1.11.0/go.mod h1:LUxbIzbOniOlMKjJjyPfpl4v+PKK2cNJn91OQbhoJI0=
+go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
+go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
+go.uber.org/multierr v1.10.0 h1:S0h4aNzvfcFsC3dRF1jLoaov7oRaKqRGC/pUEJ2yvPQ=
+go.uber.org/multierr v1.10.0/go.mod h1:20+QtiLqy0Nd6FdQB9TLXag12DsQkrbs3htMFfDN80Y=
+go.uber.org/zap v1.27.1 h1:08RqriUEv8+ArZRYSTXy1LeBScaMpVSTBhCeaZYfMYc=
+go.uber.org/zap v1.27.1/go.mod h1:GB2qFLM7cTU87MWRP2mPIjqfIDnGu+VIO4V/SdhGo2E=
+go.yaml.in/yaml/v2 v2.4.2 h1:DzmwEr2rDGHl7lsFgAHxmNz/1NlQ7xLIrlN2h5d1eGI=
+go.yaml.in/yaml/v2 v2.4.2/go.mod h1:081UH+NErpNdqlCXm3TtEran0rJZGxAYx9hb/ELlsPU=
+go.yaml.in/yaml/v3 v3.0.4 h1:tfq32ie2Jv2UxXFdLJdh3jXuOzWiL1fo0bu/FbuKpbc=
+go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
+golang.org/x/arch v0.0.0-20210923205945-b76863e36670/go.mod h1:5om86z9Hs0C8fWVUuoMHwpExlXzs5Tkyp9hOrfG7pp8=
+golang.org/x/arch v0.3.0 h1:02VY4/ZcO/gBOH6PUaoiptASxtXU10jazRCP865E97k=
+golang.org/x/arch v0.3.0/go.mod h1:5om86z9Hs0C8fWVUuoMHwpExlXzs5Tkyp9hOrfG7pp8=
+golang.org/x/crypto v0.0.0-20190308221718-c2843e01d9a2/go.mod h1:djNgcEr1/C05ACkg1iLfiJU5Ep61QUkGW8qpdssI0+w=
+golang.org/x/crypto v0.0.0-20210921155107-089bfa567519/go.mod h1:GvvjBRRGRdwPK5ydBHafDWAxML/pGHZbMvKqRZ5+Abc=
+golang.org/x/crypto v0.6.0/go.mod h1:OFC/31mSvZgRz0V1QTNCzfAI1aIRzbiufJtkMIlEp58=
+golang.org/x/crypto v0.13.0/go.mod h1:y6Z2r+Rw4iayiXXAIxJIDAJ1zMW4yaTpebo8fPOliYc=
+golang.org/x/crypto v0.19.0/go.mod h1:Iy9bg/ha4yyC70EfRS8jz+B6ybOBKMaSxLj6P6oBDfU=
+golang.org/x/crypto v0.23.0/go.mod h1:CKFgDieR+mRhux2Lsu27y0fO304Db0wZe70UKqHu0v8=
+golang.org/x/crypto v0.31.0/go.mod h1:kDsLvtWBEx7MV9tJOj9bnXsPbxwJQ6csT/x4KIN4Ssk=
+golang.org/x/crypto v0.48.0 h1:/VRzVqiRSggnhY7gNRxPauEQ5Drw9haKdM0jqfcCFts=
+golang.org/x/crypto v0.48.0/go.mod h1:r0kV5h3qnFPlQnBSrULhlsRfryS2pmewsg+XfMgkVos=
+golang.org/x/mod v0.6.0-dev.0.20220419223038-86c51ed26bb4/go.mod h1:jJ57K6gSWd91VN4djpZkiMVwK6gcyfeH4XE8wZrZaV4=
+golang.org/x/mod v0.8.0/go.mod h1:iBbtSCu2XBx23ZKBPSOrRkjjQPZFPuis4dIYUhu/chs=
+golang.org/x/mod v0.12.0/go.mod h1:iBbtSCu2XBx23ZKBPSOrRkjjQPZFPuis4dIYUhu/chs=
+golang.org/x/mod v0.15.0/go.mod h1:hTbmBsO62+eylJbnUtE2MGJUyE7QWk4xUqPFrRgJ+7c=
+golang.org/x/mod v0.17.0/go.mod h1:hTbmBsO62+eylJbnUtE2MGJUyE7QWk4xUqPFrRgJ+7c=
+golang.org/x/net v0.0.0-20190620200207-3b0461eec859/go.mod h1:z5CRVTTTmAJ677TzLLGU+0bjPO0LkuOLi4/5GtJWs/s=
+golang.org/x/net v0.0.0-20200114155413-6afb5195e5aa/go.mod h1:z5CRVTTTmAJ677TzLLGU+0bjPO0LkuOLi4/5GtJWs/s=
+golang.org/x/net v0.0.0-20210226172049-e18ecbb05110/go.mod h1:m0MpNAwzfU5UDzcl9v0D8zg8gWTRqZa9RBIspLL5mdg=
+golang.org/x/net v0.0.0-20220722155237-a158d28d115b/go.mod h1:XRhObCWvk6IyKnWLug+ECip1KBveYUHfp+8e9klMJ9c=
+golang.org/x/net v0.6.0/go.mod h1:2Tu9+aMcznHK/AK1HMvgo6xiTLG5rD5rZLDS+rp2Bjs=
+golang.org/x/net v0.7.0/go.mod h1:2Tu9+aMcznHK/AK1HMvgo6xiTLG5rD5rZLDS+rp2Bjs=
+golang.org/x/net v0.10.0/go.mod h1:0qNGK6F8kojg2nk9dLZ2mShWaEBan6FAoqfSigmmuDg=
+golang.org/x/net v0.15.0/go.mod h1:idbUs1IY1+zTqbi8yxTbhexhEEk5ur9LInksu6HrEpk=
+golang.org/x/net v0.21.0/go.mod h1:bIjVDfnllIU7BJ2DNgfnXvpSvtn8VRwhlsaeUTyUS44=
+golang.org/x/net v0.25.0/go.mod h1:JkAGAh7GEvH74S6FOH42FLoXpXbE/aqXSrIQjXgsiwM=
+golang.org/x/net v0.33.0/go.mod h1:HXLR5J+9DxmrqMwG9qjGCxZ+zKXxBru04zlTvWlWuN4=
+golang.org/x/net v0.49.0 h1:eeHFmOGUTtaaPSGNmjBKpbng9MulQsJURQUAfUwY++o=
+golang.org/x/net v0.49.0/go.mod h1:/ysNB2EvaqvesRkuLAyjI1ycPZlQHM3q01F02UY/MV8=
+golang.org/x/sync v0.0.0-20190423024810-112230192c58/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
+golang.org/x/sync v0.0.0-20220722155255-886fb9371eb4/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
+golang.org/x/sync v0.1.0/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
+golang.org/x/sync v0.3.0/go.mod h1:FU7BRWz2tNW+3quACPkgCx/L+uEAv1htQ0V83Z9Rj+Y=
+golang.org/x/sync v0.6.0/go.mod h1:Czt+wKu1gCyEFDUtn0jG5QVvpJ6rzVqr5aXyt9drQfk=
+golang.org/x/sync v0.7.0/go.mod h1:Czt+wKu1gCyEFDUtn0jG5QVvpJ6rzVqr5aXyt9drQfk=
+golang.org/x/sync v0.10.0/go.mod h1:Czt+wKu1gCyEFDUtn0jG5QVvpJ6rzVqr5aXyt9drQfk=
+golang.org/x/sync v0.19.0 h1:vV+1eWNmZ5geRlYjzm2adRgW2/mcpevXNg50YZtPCE4=
+golang.org/x/sync v0.19.0/go.mod h1:9KTHXmSnoGruLpwFjVSX0lNNA75CykiMECbovNTZqGI=
+golang.org/x/sys v0.0.0-20190215142949-d0b11bdaac8a/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
+golang.org/x/sys v0.0.0-20201119102817-f84b799fce68/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+golang.org/x/sys v0.0.0-20210615035016-665e8c7367d1/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.0.0-20220520151302-bc2c85ada10a/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.0.0-20220704084225-05e143d24a9e/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.0.0-20220722155257-8c9f86f7a55f/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.5.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.6.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.8.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.12.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.17.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
+golang.org/x/sys v0.20.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
+golang.org/x/sys v0.28.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
+golang.org/x/sys v0.41.0 h1:Ivj+2Cp/ylzLiEU89QhWblYnOE9zerudt9Ftecq2C6k=
+golang.org/x/sys v0.41.0/go.mod h1:OgkHotnGiDImocRcuBABYBEXf8A9a87e/uXjp9XT3ks=
+golang.org/x/telemetry v0.0.0-20240228155512-f48c80bd79b2/go.mod h1:TeRTkGYfJXctD9OcfyVLyj2J3IxLnKwHJR8f4D8a3YE=
+golang.org/x/term v0.0.0-20201126162022-7de9c90e9dd1/go.mod h1:bj7SfCRtBDWHUb9snDiAeCFNEtKQo2Wmx5Cou7ajbmo=
+golang.org/x/term v0.0.0-20210927222741-03fcf44c2211/go.mod h1:jbD1KX2456YbFQfuXm/mYQcufACuNUgVhRMnK/tPxf8=
+golang.org/x/term v0.5.0/go.mod h1:jMB1sMXY+tzblOD4FWmEbocvup2/aLOaQEp7JmGp78k=
+golang.org/x/term v0.8.0/go.mod h1:xPskH00ivmX89bAKVGSKKtLOWNx2+17Eiy94tnKShWo=
+golang.org/x/term v0.12.0/go.mod h1:owVbMEjm3cBLCHdkQu9b1opXd4ETQWc3BhuQGKgXgvU=
+golang.org/x/term v0.17.0/go.mod h1:lLRBjIVuehSbZlaOtGMbcMncT+aqLLLmKrsjNrUguwk=
+golang.org/x/term v0.20.0/go.mod h1:8UkIAJTvZgivsXaD6/pH6U9ecQzZ45awqEOzuCvwpFY=
+golang.org/x/term v0.27.0/go.mod h1:iMsnZpn0cago0GOrHO2+Y7u7JPn5AylBrcoWkElMTSM=
+golang.org/x/text v0.3.0/go.mod h1:NqM8EUOU14njkJ3fqMW+pc6Ldnwhi/IjpwHt7yyuwOQ=
+golang.org/x/text v0.3.3/go.mod h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=
+golang.org/x/text v0.3.7/go.mod h1:u+2+/6zg+i71rQMx5EYifcz6MCKuco9NR6JIITiCfzQ=
+golang.org/x/text v0.3.8/go.mod h1:E6s5w1FMmriuDzIBO73fBruAKo1PCIq6d2Q6DHfQ8WQ=
+golang.org/x/text v0.7.0/go.mod h1:mrYo+phRRbMaCq/xk9113O4dZlRixOauAjOtrjsXDZ8=
+golang.org/x/text v0.9.0/go.mod h1:e1OnstbJyHTd6l/uOt8jFFHp6TRDWZR/bV3emEE/zU8=
+golang.org/x/text v0.13.0/go.mod h1:TvPlkZtksWOMsz7fbANvkp4WM8x/WCo/om8BMLbz+aE=
+golang.org/x/text v0.14.0/go.mod h1:18ZOQIKpY8NJVqYksKHtTdi31H5itFRjB5/qKTNYzSU=
+golang.org/x/text v0.15.0/go.mod h1:18ZOQIKpY8NJVqYksKHtTdi31H5itFRjB5/qKTNYzSU=
+golang.org/x/text v0.21.0/go.mod h1:4IBbMaMmOPCJ8SecivzSH54+73PCFmPWxNTLm+vZkEQ=
+golang.org/x/text v0.34.0 h1:oL/Qq0Kdaqxa1KbNeMKwQq0reLCCaFtqu2eNuSeNHbk=
+golang.org/x/text v0.34.0/go.mod h1:homfLqTYRFyVYemLBFl5GgL/DWEiH5wcsQ5gSh1yziA=
+golang.org/x/time v0.5.0 h1:o7cqy6amK/52YcAKIPlM3a+Fpj35zvRj2TP+e1xFSfk=
+golang.org/x/time v0.5.0/go.mod h1:3BpzKBy/shNhVucY/MWOyx10tF3SFh9QdLuxbVysPQM=
+golang.org/x/tools v0.0.0-20180917221912-90fa682c2a6e/go.mod h1:n7NCudcB/nEzxVGmLbDWY5pfWTLqBcC2KZ6jyYvM4mQ=
+golang.org/x/tools v0.0.0-20191119224855-298f0cb1881e/go.mod h1:b+2E5dAYhXwXZwtnZ6UAqBI28+e2cm9otk0dWdXHAEo=
+golang.org/x/tools v0.1.12/go.mod h1:hNGJHUnrk76NpqgfD5Aqm5Crs+Hm0VOH/i9J2+nxYbc=
+golang.org/x/tools v0.6.0/go.mod h1:Xwgl3UAJ/d3gWutnCtw505GrjyAbvKui8lOU390QaIU=
+golang.org/x/tools v0.13.0/go.mod h1:HvlwmtVNQAhOuCjW7xxvovg8wbNq7LwfXh/k7wXUl58=
+golang.org/x/tools v0.21.1-0.20240508182429-e35e4ccd0d2d/go.mod h1:aiJjzUbINMkxbQROHiO6hDPo2LHcIPhhQsa9DLh0yGk=
+golang.org/x/xerrors v0.0.0-20190717185122-a985d3407aa7/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
+golang.org/x/xerrors v0.0.0-20191204190536-9bdfabe68543/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
+google.golang.org/appengine v1.6.8 h1:IhEN5q69dyKagZPYMSdIjS2HqprW324FRQZJcGqPAsM=
+google.golang.org/appengine v1.6.8/go.mod h1:1jJ3jBArFh5pcgW8gCtRJnepW8FzD1V44FJffLiz/Ds=
+google.golang.org/protobuf v1.26.0-rc.1/go.mod h1:jlhhOSvTdKEhbULTjvd4ARK9grFBp09yW+WbY/TyQbw=
+google.golang.org/protobuf v1.26.0/go.mod h1:9q0QmTI4eRPtz6boOQmLYwt+qCgq0jsYwAQnmE0givc=
+google.golang.org/protobuf v1.36.10 h1:AYd7cD/uASjIL6Q9LiTjz8JLcrh/88q5UObnmY3aOOE=
+google.golang.org/protobuf v1.36.10/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
+gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c h1:Hei/4ADfdWqJk1ZMxUNpqntNwaWcugrBjAiHlqqRiVk=
+gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c/go.mod h1:JHkPIbrfpd72SG/EVd6muEfDQjcINNoR0C8j2r3qZ4Q=
+gopkg.in/yaml.v2 v2.2.2/go.mod h1:hI93XBmqTisBFMUTm0b8Fm+jr3Dg1NNxqwp+5A1VGuI=
+gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
+gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+rsc.io/pdf v0.1.1/go.mod h1:n8OzWcQ6Sp37PL01nO98y4iUCRdTGarVfzxY20ICaU4=
+===== ./internal/core/domain/endpoint.go =====
+package domain
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+const (
+	FormatQuery     = "query"
+	FormatFormData  = "form_data"
+	FormatJSON      = "json"
+	FormatMultipart = "multipart"
+)
+
+// Endpoint đại diện cho một điểm mù (Attack Surface) có thể bị tấn công trên website
+type Endpoint struct {
+	URL    string   `json:"url"`
+	Method string   `json:"method"` // GET hoặc POST
+	Params []string `json:"params"` // Danh sách các tham số (ví dụ: ["id", "username", "password"])
+
+	// ContentType quy định Header Content-Type khi Fuzzer gửi Request
+	ContentType string `json:"content_type"`
+
+	// ContentFormat chỉ định Fuzzer cách đóng gói mã độc (Ném vào URL hay gói thành Json)
+	PayloadFormat string `json:"payload_format"`
+
+	// IsMutating (Cờ an toàn): True nếu là POST/PUT/DELETE.
+	// Phục vụ tính năng Safe Mode (Chỉ quét GET) ở môi trường Production của khách hàng
+	IsMutating bool `json:"is_mutating"`
+}
+
+// GenerateHash tạo ra một chuỗi Hash duy nhất để lọc trùng lặp (Deduplication)
+// Ví dụ: 10 bài viết cùng cấu trúc ?id=... sẽ chỉ được quét 1 lần để tối ưu tài nguyên
+func (e *Endpoint) GenerateHash() string {
+	// Bóc tách URL gốc bỏ qua query string để gom nhóm
+	// baseURL := strings.Split(e.URL, "?")[0]
+
+	// Sắp xếp tham số để đảm bảo tính nhất quán (id,name giống name,id)
+	sortedParams := make([]string, len(e.Params))
+	copy(sortedParams, e.Params)
+	sort.Strings(sortedParams)
+
+	// paramStr := strings.Join(sortedParams, ",")
+	raw := fmt.Sprintf("%s|%s|%s|%s",
+		strings.ToLower(e.URL),
+		strings.ToUpper(e.Method),
+		strings.Join(sortedParams, ","),
+		e.PayloadFormat,
+	)
+	// rawString := fmt.Sprintf("%s|%s|%s", baseURL, e.Method, paramStr)
+
+	hash := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(hash[:])
+}
+===== ./internal/core/domain/event.go =====
+package domain
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type ScanJobEvent struct {
+	ScanID    uuid.UUID `json:"scan_id"`
+	TargetURL string    `json:"target_url"`
+	Config    string    `json:"config"`
+	CreatedAt time.Time `json:"created_at"`
+}
+type VulnerabilityEvent struct {
+	ScanID    uuid.UUID `json:"scan_id"`
+	Type      string    `json:"type"`
+	Severity  string    `json:"severity"`
+	URL       string    `json:"url"`
+	Parameter string    `json:"parameter"`
+	Message   string    `json:"message"`
+	Timestamp time.Time `json:"timestamp"`
+}
+===== ./internal/core/domain/scan.go =====
+package domain
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type ScanStatus string
+
+const (
+	StatusPending    ScanStatus = "pending"
+	StatusInProgress ScanStatus = "in_progress"
+	StatusCompleted  ScanStatus = "completed"
+	StatusFailed     ScanStatus = "failed"
+)
+
+
+type Scan struct {
+	ID               uuid.UUID  `json:"id" db:"id"`
+	UserID           *uuid.UUID `json:"user_id,omitempty" db:"user_id"` 
+	TargetURL        string     `json:"target_url" db:"target_url"`
+	Status           ScanStatus `json:"status" db:"status"`
+	Config           string     `json:"config" db:"config"` 
+	TotalURLsCrawled int        `json:"total_urls_crawled" db:"total_urls_crawled"`
+	TotalVulnsFound  int        `json:"total_vulnerabilities" db:"total_vulnerabilities"`
+	StartedAt        *time.Time `json:"started_at,omitempty" db:"started_at"`
+	CompletedAt      *time.Time `json:"completed_at,omitempty" db:"completed_at"`
+	CreatedAt        time.Time  `json:"created_at" db:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at" db:"updated_at"`
+}
+===== ./internal/core/domain/user.go =====
+package domain
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type User struct {
+	ID       uuid.UUID `json:"id" db:"id"`
+	Username string    `json:"username" db:"username"`
+
+	PasswordHash string `json:"-" db:"password_hash"`
+
+	Role      string    `json:"role" db:"role"`
+	CreatedAt time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
+}
+===== ./internal/core/domain/vulnerability.go =====
+package domain
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type VulnSeverity string
+
+// Vulnerability mô tả một lỗ hổng dựa trên chuẩn báo cáo an toàn thông tin
+type Vulnerability struct {
+	ID        uuid.UUID `json:"id" db:"id"`
+	ScanID    uuid.UUID `json:"scan_id" db:"scan_id"`
+	Type      string    `json:"type" db:"type"`         // Ví dụ: SQL Injection
+	CWE       string    `json:"cwe" db:"cwe"`           // TIÊU CHUẨN QUỐC TẾ: Ví dụ CWE-89
+	Severity  string    `json:"severity" db:"severity"` // critical, high, medium, low, info
+	URL       string    `json:"url" db:"url"`
+	Parameter string    `json:"parameter" db:"parameter"` // Tham số bị dính lỗi (ví dụ: id)
+	Payload   string    `json:"payload" db:"payload"`     // Mã độc đã tiêm thành công
+	Evidence  string    `json:"evidence" db:"evidence"`   // Bằng chứng (đoạn HTML chứa lỗi)
+	CreatedAt time.Time `json:"created_at" db:"created_at"`
+}
+
+// Tóm tắt số lượng lỗ hổng theo mức độ nghiêm trọng
+type ScanSeveritySummary struct {
+	Total    int `json:"total"`
+	Critical int `json:"critical"`
+	High     int `json:"high"`
+	Medium   int `json:"medium"`
+	Low      int `json:"low"`
+	Info     int `json:"info"`
+}
+===== ./internal/core/handler/auth_handler.go =====
+package handler
+
+import (
+	"net/http"
+
+	"github.com/dongockien/web-security-scanner/internal/core/service"
+	"github.com/dongockien/web-security-scanner/pkg/config"
+	"github.com/gin-gonic/gin"
+)
+
+type AuthHandler struct {
+	authService service.AuthService
+	cfg         *config.Config
+}
+
+func NewAuthHandler(authService service.AuthService, cfg *config.Config) *AuthHandler {
+	return &AuthHandler{
+		authService: authService,
+		cfg:         cfg,
+	}
+
+}
+
+type LoginRequest struct {
+	Username string `json:"username" binding:"required"`
+	Password string `json:"password" binding:"required"`
+}
+
+func (h *AuthHandler) Login(c *gin.Context) {
+	var req LoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Vui lòng nhập đầy đủ username và password"})
+		return
+	}
+	token, err := h.authService.Login(c.Request.Context(), req.Username, req.Password, h.cfg.JWTSecret)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"message": "Đăng nhập thành công",
+		"token":   token,
+	})
+}
+===== ./internal/core/handler/scan_handler.go =====
+package handler
+
+import (
+	"net/http"
+	"strconv"
+
+	"github.com/dongockien/web-security-scanner/internal/core/service"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/metrics"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+)
+
+type ScanHandler struct {
+	scanService service.ScanService
+}
+
+func NewScanHandler(scanService service.ScanService) *ScanHandler {
+	return &ScanHandler{scanService: scanService}
+}
+
+type CreateScanRequest struct {
+	TargetURL string `json:"target_url" binding:"required,url"`
+	Config    string `json:"config"`
+}
+
+func (h *ScanHandler) CreateScan(c *gin.Context) {
+	var req CreateScanRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Dữ liệu không hợp lệ hoặc URL sai định dạng"})
+		return
+	}
+
+	if req.Config == "" {
+		req.Config = "{}"
+	}
+
+	// LẤY USER_ID TỪ MIDDLEWARE ĐỂ TRUYỀN XUỐNG SERVICE
+	userIDStr := c.GetString("user_id")
+	userID, _ := uuid.Parse(userIDStr)
+
+	// Truyền userID vào hàm
+	scan, err := h.scanService.CreateScan(c.Request.Context(), userID, req.TargetURL, req.Config)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Không thể tạo phiên quét tại thời điểm này"})
+		return
+	}
+	metrics.TotalScansCreated.Inc()
+	c.JSON(http.StatusAccepted, gin.H{
+		"message": "Đã tiếp nhận yêu cầu quét",
+		"data":    scan,
+	})
+}
+
+type VulnInstance struct {
+	URL       string `json:"url"`
+	Parameter string `json:"parameter"`
+	Payload   string `json:"payload"`
+	Evidence  string `json:"evidence"`
+}
+
+type GroupedVuln struct {
+	Type      string         `json:"type"`
+	Severity  string         `json:"severity"`
+	Count     int            `json:"count"`
+	Instances []VulnInstance `json:"instances"`
+}
+
+func (h *ScanHandler) GetScan(c *gin.Context) {
+	id := c.Param("id")
+	userIDStr := c.GetString("user_id")
+
+	logger.Log.Info("API: Bắt đầu xử lý Request GetScan", zap.String("scan_id", id), zap.String("user_id", userIDStr))
+
+	userID, parseErr := uuid.Parse(userIDStr)
+	if parseErr != nil {
+		logger.Log.Error("API: Lỗi parse userID từ token", zap.Error(parseErr), zap.String("user_id_str", userIDStr))
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Dữ liệu xác thực không hợp lệ"})
+		return
+	}
+	scan, vulns, err := h.scanService.GetScanResult(c.Request.Context(), userID, id)
+	if err != nil {
+		logger.Log.Error("API: Lỗi từ Service khi lấy ScanResult", zap.Error(err), zap.String("scan_id", id))
+		c.JSON(http.StatusNotFound, gin.H{"error": "Không tìm thấy phiên quét hoặc ID không hợp lệ"})
+		return
+	}
+	logger.Log.Info("API: Nhận dữ liệu từ Service thành công", zap.Int("vulns_count_from_service", len(vulns)))
+	groupedMap := make(map[string]*GroupedVuln)
+
+	for _, v := range vulns {
+		key := v.Type + "_" + v.Severity
+
+		if _, exists := groupedMap[key]; !exists {
+			groupedMap[key] = &GroupedVuln{
+				Type:      v.Type,
+				Severity:  v.Severity,
+				Count:     0,
+				Instances: []VulnInstance{},
+			}
+		}
+		groupedMap[key].Count++
+		groupedMap[key].Instances = append(groupedMap[key].Instances, VulnInstance{
+			URL:       v.URL,
+			Parameter: v.Parameter,
+			Payload:   v.Payload,
+			Evidence:  v.Evidence,
+		})
+	}
+
+	groupedResult := make([]GroupedVuln, 0)
+	for _, group := range groupedMap {
+		groupedResult = append(groupedResult, *group)
+	}
+	logger.Log.Info("API: Hoàn tất gom nhóm dữ liệu trả về", zap.Int("grouped_categories", len(groupedResult)))
+	c.JSON(http.StatusOK, gin.H{
+		"message":         "Thành công",
+		"scan":            scan,
+		"vulnerabilities": groupedResult,
+	})
+}
+func (h *ScanHandler) GetScans(c *gin.Context) {
+	pageStr := c.DefaultQuery("page", "1")
+	limitStr := c.DefaultQuery("limit", "10")
+
+	page, _ := strconv.Atoi(pageStr)
+	limit, _ := strconv.Atoi(limitStr)
+
+	userIDStr := c.GetString("user_id")
+	userID, _ := uuid.Parse(userIDStr)
+	scans, total, err := h.scanService.GetScans(c.Request.Context(), userID, page, limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Không thể lấy danh sách phiên quét"})
+		return
+	}
+
+	totalPages := total / limit
+	if total%limit != 0 {
+		totalPages++
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"data": scans,
+		"meta": gin.H{
+			"total_records": total,
+			"total_pages":   totalPages,
+			"current_page":  page,
+			"limit":         limit,
+		},
+	})
+}
+func (h *ScanHandler) GetScanSummary(c *gin.Context) {
+	scanID := c.Param("id")
+	userIDStr := c.GetString("user_id")
+	userID, _ := uuid.Parse(userIDStr)
+	summary, err := h.scanService.GetScanSummary(c.Request.Context(), userID, scanID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Lỗi khi lấy báo cáo thống kê"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "Thành công",
+		"data":    summary,
+	})
+}
+===== ./internal/core/handler/vuln_consumer.go =====
+package handler
+
+import (
+	"encoding/json"
+
+	"github.com/IBM/sarama"
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/websocket"
+	"go.uber.org/zap"
+)
+
+type VulConsumerHandler struct {
+}
+
+func (h *VulConsumerHandler) Setup(sarama.ConsumerGroupSession) error {
+	return nil
+}
+
+func (h *VulConsumerHandler) Cleanup(sarama.ConsumerGroupSession) error {
+	return nil
+}
+
+func (h *VulConsumerHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	for message := range claim.Messages() {
+		var event domain.VulnerabilityEvent
+		if err := json.Unmarshal(message.Value, &event); err == nil {
+			bytes, _ := json.Marshal(event)
+			websocket.GlobalHub.Broadcast(bytes)
+			// logger.Log.Info("API Server nhận được cảnh báo lỗi, đã Broadcast qua WebSocket!", zap.String("type", event.Type))
+			logger.Log.Debug("Đã Broadcast cảnh báo", zap.String("type", event.Type), zap.String("severity", event.Severity))
+		}
+		session.MarkMessage(message, "")
+	}
+	return nil
+}
+===== ./internal/core/repository/scan_repo.go =====
+package repository
+
+import (
+	"context"
+	"strings"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/jmoiron/sqlx"
+	"github.com/lib/pq"
+	"go.uber.org/zap"
+)
+
+type ScanRepository interface {
+	Create(ctx context.Context, scan *domain.Scan) error
+	CreateWithTask(ctx context.Context, scan *domain.Scan, task func() error) error
+	GetByID(ctx context.Context, id string, userID string) (*domain.Scan, error) // THÊM userID
+	UpdateStatus(ctx context.Context, id string, status domain.ScanStatus) error
+	GetScans(ctx context.Context, userID string, limit int, offset int) ([]domain.Scan, int, error) // THÊM userID
+	UpdateScanSummary(ctx context.Context, id string, totalURLs int, totalVulns int) error
+
+	CreateVulnerability(ctx context.Context, vuln *domain.Vulnerability) error
+	GetVulnerabilities(ctx context.Context, scanID string) ([]domain.Vulnerability, error)
+	GetScanSummaryReport(ctx context.Context, scanID string) (*domain.ScanSeveritySummary, error)
+}
+
+type scanRepository struct {
+	db *sqlx.DB
+}
+
+func NewScanRepository(db *sqlx.DB) ScanRepository {
+	return &scanRepository{db: db}
+}
+
+func (r *scanRepository) Create(ctx context.Context, scan *domain.Scan) error {
+	query := `
+		INSERT INTO scans (id, user_id, target_url, status, config, created_at, updated_at)
+		VALUES (:id, :user_id, :target_url, :status, :config, :created_at, :updated_at)
+	`
+	_, err := r.db.NamedExecContext(ctx, query, scan)
+	return err
+}
+
+func (r *scanRepository) CreateWithTask(ctx context.Context, scan *domain.Scan, task func() error) error {
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+
+	query := `
+		INSERT INTO scans (id, user_id, target_url, status, config, created_at, updated_at)
+		VALUES (:id, :user_id, :target_url, :status, :config, :created_at, :updated_at)
+	`
+
+	_, err = tx.NamedExecContext(ctx, query, scan)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+
+	if err := task(); err != nil {
+		tx.Rollback()
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (r *scanRepository) GetByID(ctx context.Context, id string, userID string) (*domain.Scan, error) {
+	var scan domain.Scan
+	query := `SELECT * FROM scans WHERE id = $1 AND user_id = $2`
+	err := r.db.GetContext(ctx, &scan, query, id, userID)
+	if err != nil {
+		return nil, err
+	}
+	return &scan, nil
+}
+
+func (r *scanRepository) UpdateStatus(ctx context.Context, id string, status domain.ScanStatus) error {
+	query := `UPDATE scans SET status = $1, updated_at = NOW() WHERE id = $2`
+	_, err := r.db.ExecContext(ctx, query, status, id)
+	return err
+}
+
+func (r *scanRepository) UpdateScanSummary(ctx context.Context, id string, totalURLs int, totalVulns int) error {
+	query := `
+		UPDATE scans 
+		SET total_urls_crawled = $1, total_vulnerabilities = $2, updated_at = NOW() 
+		WHERE id = $3
+	`
+	_, err := r.db.ExecContext(ctx, query, totalURLs, totalVulns, id)
+	return err
+}
+func (r *scanRepository) CreateVulnerability(ctx context.Context, vuln *domain.Vulnerability) error {
+	query := `
+		INSERT INTO vulnerabilities (id, scan_id, type, cwe, severity, url, parameter, payload, evidence, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`
+	_, err := r.db.ExecContext(ctx, query,
+		vuln.ID,
+		vuln.ScanID,
+		vuln.Type,
+		vuln.CWE, // Bổ sung tham số thứ 4: CWE
+		vuln.Severity,
+		vuln.URL,
+		vuln.Parameter,
+		vuln.Payload,
+		vuln.Evidence,
+		vuln.CreatedAt,
+	)
+	// Thêm log để theo dõi việc lưu DB
+	if err != nil {
+		// Chỉ log Error nếu không phải là lỗi trùng lặp (23505)
+		if pqErr, ok := err.(*pq.Error); !ok || pqErr.Code != "23505" {
+			logger.Log.Error("Repo: Lỗi Insert lỗ hổng vào DB", zap.Error(err), zap.String("scan_id", vuln.ScanID.String()))
+		}
+	} else {
+		// Nếu muốn cực kỳ chắc chắn, có thể mở dòng log Debug này (tùy chọn)
+		// logger.Log.Debug("Repo: Insert thành công", zap.String("scan_id", vuln.ScanID.String()), zap.String("type", vuln.Type))
+	}
+	return err
+}
+func (r *scanRepository) GetVulnerabilities(ctx context.Context, scanID string) ([]domain.Vulnerability, error) {
+	var vulns []domain.Vulnerability
+	query := `SELECT * FROM vulnerabilities WHERE scan_id = $1 ORDER BY created_at DESC`
+	logger.Log.Debug("Repo: Đang thực thi Query GetVulnerabilities", zap.String("scan_id", scanID), zap.String("query", query))
+	err := r.db.SelectContext(ctx, &vulns, query, scanID)
+	if err != nil {
+		logger.Log.Error("Repo: Lỗi Query lỗ hổng", zap.Error(err), zap.String("scan_id", scanID))
+	} else {
+		logger.Log.Info("Repo: Đã lấy được lỗ hổng từ DB", zap.Int("count", len(vulns)), zap.String("scan_id", scanID))
+	}
+	return vulns, err
+}
+func (r *scanRepository) GetScans(ctx context.Context, userID string, limit int, offset int) ([]domain.Scan, int, error) {
+	var scans []domain.Scan
+	var total int
+
+	countQuery := `SELECT COUNT(*) FROM scans WHERE user_id = $1`
+	err := r.db.GetContext(ctx, &total, countQuery, userID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	query := `SELECT * FROM scans WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`
+	err = r.db.SelectContext(ctx, &scans, query, userID, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	return scans, total, nil
+}
+func (r *scanRepository) GetScanSummaryReport(ctx context.Context, scanID string) (*domain.ScanSeveritySummary, error) {
+	query := `SELECT severity, COUNT(*) FROM vulnerabilities WHERE scan_id = $1 GROUP BY severity`
+	logger.Log.Debug("Repo: Đang thực thi Query GetScanSummaryReport", zap.String("scan_id", scanID))
+	rows, err := r.db.QueryContext(ctx, query, scanID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	summary := &domain.ScanSeveritySummary{}
+	for rows.Next() {
+		var severity string
+		var count int
+		if err := rows.Scan(&severity, &count); err != nil {
+			return nil, err
+		}
+		summary.Total += count
+		severityLower := strings.ToLower(severity)
+		logger.Log.Debug("Repo: Đang map severity", zap.String("original", severity), zap.String("lowered", severityLower), zap.Int("count", count))
+		switch severityLower {
+		case "critical":
+			summary.Critical = count
+		case "high":
+			summary.High = count
+		case "medium":
+			summary.Medium = count
+		case "low":
+			summary.Low = count
+		case "info":
+			summary.Info = count
+		default:
+			// Tùy chọn: Log ra nếu có severity lạ lọt vào DB
+			logger.Log.Warn("Phát hiện mức độ lỗi không xác định", zap.String("severity", severity))
+
+		}
+	}
+	logger.Log.Info("Repo: Hoàn thành Summary Report", zap.Int("total_vulns", summary.Total))
+	return summary, nil
+}
+===== ./internal/core/repository/user_repo.go =====
+package repository
+
+import (
+	"context"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/jmoiron/sqlx"
+)
+
+type UserRepository interface {
+	GetByUsername(ctx context.Context, username string) (*domain.User, error)
+}
+
+type userRepository struct {
+	db *sqlx.DB
+}
+
+func NewUserRepository(db *sqlx.DB) UserRepository {
+	return &userRepository{db: db}
+
+}
+
+func (r *userRepository) GetByUsername(ctx context.Context, username string) (*domain.User, error) {
+	var user domain.User
+	query := `SELECT * FROM users WHERE username = $1`
+
+	err := r.db.GetContext(ctx, &user, query, username)
+
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+===== ./internal/core/service/auth_service.go =====
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/dongockien/web-security-scanner/internal/core/repository"
+	"github.com/dongockien/web-security-scanner/pkg/auth"
+	"golang.org/x/crypto/bcrypt"
+)
+
+type AuthService interface {
+	Login(ctx context.Context, username string, password string, jwtSecret string) (string, error)
+}
+
+type authService struct {
+	userRepo repository.UserRepository
+}
+
+func NewAuthService(userRepo repository.UserRepository) AuthService {
+	return &authService{userRepo: userRepo}
+}
+
+func (s *authService) Login(ctx context.Context, username string, password string, jwtSecret string) (string, error) {
+
+	user, err := s.userRepo.GetByUsername(ctx, username)
+	if err != nil {
+		fmt.Println("DEBUG - Lỗi truy vấn DB:", err)
+		return "", errors.New("sai tài khoản hoặc mật khẩu")
+	}
+
+	fmt.Println("DEBUG - Hash kéo từ DB lên là:", user.PasswordHash)
+	err = bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password))
+	if err != nil {
+		fmt.Println("DEBUG - Lỗi Bcrypt từ chối:", err)
+		return "", errors.New("sai tài khoản hoặc mật khẩu")
+	}
+
+	token, err := auth.GenerateToken(user.ID.String(), user.Username, user.Role, jwtSecret)
+	if err != nil {
+		return "", errors.New("hệ thống không thể cấp token lúc này")
+	}
+
+	return token, nil
+}
+===== ./internal/core/service/scan_service.go =====
+package service
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/internal/core/repository"
+	"github.com/dongockien/web-security-scanner/pkg/kafka"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+)
+
+type ScanService interface {
+	CreateScan(ctx context.Context, userID uuid.UUID, targetURL string, config string) (*domain.Scan, error)
+	GetScanResult(ctx context.Context, userID uuid.UUID, id string) (*domain.Scan, []domain.Vulnerability, error)
+	GetScans(ctx context.Context, userID uuid.UUID, page int, limit int) ([]domain.Scan, int, error)
+	GetScanSummary(ctx context.Context, userID uuid.UUID, id string) (*domain.ScanSeveritySummary, error)
+}
+
+type scanService struct {
+	repo     repository.ScanRepository
+	producer kafka.Producer
+}
+
+func NewScanService(repo repository.ScanRepository, producer kafka.Producer) ScanService {
+	return &scanService{
+		repo:     repo,
+		producer: producer,
+	}
+}
+
+func (s *scanService) CreateScan(ctx context.Context, userID uuid.UUID, targetURL string, config string) (*domain.Scan, error) {
+	scan := &domain.Scan{
+		ID:        uuid.New(),
+		UserID:    &userID,
+		TargetURL: targetURL,
+		Status:    domain.StatusPending,
+		Config:    config,
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+
+	// Đóng gói logic Push Kafka thành một hàm Task độc lập
+	kafkaTask := func() error {
+		event := domain.ScanJobEvent{
+			ScanID:    scan.ID,
+			TargetURL: scan.TargetURL,
+			Config:    scan.Config,
+			CreatedAt: scan.CreatedAt,
+		}
+
+		err := s.producer.PublishMessage("scan-jobs", event)
+		if err != nil {
+			logger.Log.Error("Lỗi khi đẩy message vào Kafka (Transaction sẽ bị Rollback)", zap.Error(err))
+			return err
+		}
+
+		logger.Log.Info("Đã đẩy job vào Kafka thành công", zap.String("scan_id", scan.ID.String()))
+		return nil
+	}
+
+	// Dùng hàm CreateWithTask (ở file scan_repo.go) để buộc DB và Kafka vào chung 1 Transaction
+	if err := s.repo.CreateWithTask(ctx, scan, kafkaTask); err != nil {
+		logger.Log.Error("Giao dịch tạo Scan thất bại (Đã Rollback)", zap.Error(err))
+		return nil, err
+	}
+
+	return scan, nil
+}
+
+// 3 hàm chức năng
+func (s *scanService) GetScanResult(ctx context.Context, userID uuid.UUID, id string) (*domain.Scan, []domain.Vulnerability, error) {
+	scan, err := s.repo.GetByID(ctx, id, userID.String())
+	if err != nil {
+		return nil, nil, errors.New("Không tìm tháy phiên bản quét hoặc bạn không có quyền truy cập")
+	}
+
+	vulns, err := s.repo.GetVulnerabilities(ctx, id)
+	if err != nil {
+		return scan, nil, err
+	}
+
+	return scan, vulns, nil
+}
+
+func (s *scanService) GetScans(ctx context.Context, userID uuid.UUID, page int, limit int) ([]domain.Scan, int, error) {
+	offset := (page - 1) * limit
+	return s.repo.GetScans(ctx, userID.String(), limit, offset)
+}
+func (s *scanService) GetScanSummary(ctx context.Context, userID uuid.UUID, id string) (*domain.ScanSeveritySummary, error) {
+	// BẢO MẬT: Bắt buộc gọi GetByID để kiểm tra quyền sở hữu trước khi cho phép thống kê
+	_, err := s.repo.GetByID(ctx, id, userID.String())
+	if err != nil {
+		return nil, errors.New("không tìm thấy phiên quét hoặc bạn không có quyền truy cập")
+	}
+	return s.repo.GetScanSummaryReport(ctx, id)
+}
+===== ./internal/worker/engine/engine.go =====
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/internal/core/repository"
+	"github.com/dongockien/web-security-scanner/internal/worker/pool"
+	"github.com/dongockien/web-security-scanner/pkg/crawler"
+	"github.com/dongockien/web-security-scanner/pkg/httpclient"
+	"github.com/dongockien/web-security-scanner/pkg/kafka"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/metrics"
+	myredis "github.com/dongockien/web-security-scanner/pkg/redis"
+	"github.com/dongockien/web-security-scanner/pkg/scanner"
+	"github.com/dongockien/web-security-scanner/pkg/swagger"
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+	"go.uber.org/zap"
+	"golang.org/x/time/rate"
+)
+
+type ScanConfig struct {
+	Cookies      map[string]string `json:"cookies"`
+	ExcludePaths []string          `json:"exclude_paths"`
+	RPS          int               `json:"rps"`
+	ScanType     string            `json:"scan_type"`
+	IgnoreRobots bool              `json:"ignore_robots"`
+	SafeMode     bool              `json:"safe_mode"`
+	Login        *LoginConfig      `json:"login,omitempty"`
+}
+type LoginConfig struct {
+	URL      string `json:"url"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+type ScanEngine struct {
+	repo     repository.ScanRepository
+	producer kafka.Producer
+}
+
+func NewScanEngine(repo repository.ScanRepository, producer kafka.Producer) *ScanEngine {
+	return &ScanEngine{repo: repo, producer: producer}
+}
+
+func (e *ScanEngine) Run(ctx context.Context, scanID uuid.UUID, targetURL string, configStr string) error {
+	logger.Log.Info("Engine: Bắt đầu xử lý Scan", zap.String("scan_id", scanID.String()))
+	_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusInProgress)
+
+	var scanCfg ScanConfig
+	if configStr != "" && configStr != "{}" {
+		if err := json.Unmarshal([]byte(configStr), &scanCfg); err != nil {
+			logger.Log.Warn("Engine: Lỗi parse Scan Config, bỏ qua config", zap.Error(err))
+		}
+	}
+
+	// if scanCfg.ScanType != "api" { // Swagger API không dùng Cookie session nên ta bỏ qua
+	// 	if !e.isSessionValid(targetURL, scanCfg.Cookies) {
+	// 		logger.Log.Error("Engine: Session/Cookie không hợp lệ hoặc đã bị DVWA đăng xuất! Hủy phiên quét.")
+	// 		_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusFailed)
+	// 		return fmt.Errorf("authentication failed: cookie expired")
+	// 	}
+	// 	logger.Log.Info("Engine: Session hợp lệ, vượt qua chốt chặn an ninh!")
+	// }
+	if scanCfg.Login != nil && scanCfg.ScanType != "api" {
+		logger.Log.Info("Engine: Kích hoạt Auto-Login tự động...", zap.String("login_url", scanCfg.Login.URL))
+		newCookies, err := e.performLogin(ctx, scanCfg.Login)
+
+		if err != nil {
+			logger.Log.Error("Engine: Auto-Login thất bại, Hủy phiên quét!", zap.Error(err))
+			_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusFailed)
+			return err
+		}
+
+		logger.Log.Info("Engine: Auto-Login thành công! Đã trộm được Session mới.")
+
+		// Gộp cookie mới vào cấu hình cũ (để giữ lại cái security=low)
+		if scanCfg.Cookies == nil {
+			scanCfg.Cookies = make(map[string]string)
+		}
+		for k, v := range newCookies {
+			scanCfg.Cookies[k] = v
+		}
+	}
+
+	// Sau khi Auto-login xong, ta mới check chốt chặn an ninh lần cuối
+	if scanCfg.ScanType != "api" {
+		if !e.isSessionValid(targetURL, scanCfg.Cookies) {
+			logger.Log.Error("Engine: Session/Cookie không hợp lệ hoặc đã bị DVWA đăng xuất! Hủy phiên quét.")
+			_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusFailed)
+			return fmt.Errorf("authentication failed: cookie expired")
+		}
+		logger.Log.Info("Engine: Session hợp lệ, vượt qua chốt chặn an ninh!")
+	}
+	limitRPS := scanCfg.RPS
+	if limitRPS <= 0 {
+		limitRPS = 10
+	}
+	limiter := rate.NewLimiter(rate.Limit(limitRPS), limitRPS)
+
+	var endpoints []domain.Endpoint
+	var err error
+
+	// LOGIC ĐIỀU PHỐI: Kiểm tra ScanType
+	if scanCfg.ScanType == "api" {
+		logger.Log.Info("Engine: Chế độ quét API (Swagger/OpenAPI)", zap.String("target", targetURL))
+
+		endpoints, err = swagger.ParseOpenAPI(ctx, targetURL, scanID.String())
+	} else {
+		logger.Log.Info("Engine: Chế độ quét Web (Crawler)", zap.String("target", targetURL))
+		endpoints, err = crawler.RunCrawler(targetURL, 2, scanID.String(), scanCfg.Cookies, scanCfg.ExcludePaths, scanCfg.IgnoreRobots)
+	}
+
+	if err != nil {
+		logger.Log.Error("Engine: Lỗi thu thập dữ liệu mục tiêu", zap.Error(err))
+		_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusFailed)
+		return err
+	}
+
+	totalEndpoints := len(endpoints)
+	logger.Log.Info("Engine: Thu thập bề mặt tấn công hoàn tất", zap.Int("total_endpoints_found", totalEndpoints))
+
+	if totalEndpoints == 0 {
+		_ = e.repo.UpdateScanSummary(ctx, scanID.String(), 0, 0)
+		_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusCompleted)
+		return nil
+	}
+
+	sqliRule, err := scanner.LoadRuleFromFile("rules/sqli.json")
+	if err != nil {
+		sqliRule = &scanner.ScanRule{}
+	}
+
+	xssRule, err := scanner.LoadRuleFromFile("rules/xss.json")
+	if err != nil {
+		xssRule = &scanner.ScanRule{}
+	}
+
+	headerRule, err := scanner.LoadHeaderRuleFromFile("rules/headers.json")
+	if err != nil {
+		headerRule = &scanner.HeaderRule{}
+	}
+
+	// CƠ CHẾ CHECKPOINT (AUTO-SAVE)
+	checkpointKey := fmt.Sprintf("scan:%s:completed", scanID.String())
+
+	completedHashes, _ := myredis.Client.SMembers(ctx, checkpointKey).Result()
+	completedMap := make(map[string]bool)
+	for _, hash := range completedHashes {
+		completedMap[hash] = true
+	}
+
+	var pendingEndpoints []domain.Endpoint
+	for _, ep := range endpoints {
+		if !completedMap[ep.GenerateHash()] {
+			//  (SAFE MODE)
+			// Nếu SafeMode bật từ config, cấm tuyệt đối việc Fuzzing vào các cổng POST, PUT, DELETE
+			if scanCfg.SafeMode && ep.IsMutating {
+				logger.Log.Debug("Engine: [Safe Mode] Bỏ qua endpoint có khả năng thay đổi dữ liệu", zap.String("url", ep.URL), zap.String("method", ep.Method))
+				continue
+			}
+			pendingEndpoints = append(pendingEndpoints, ep)
+		}
+	}
+	totalPending := len(pendingEndpoints)
+	logger.Log.Info("Engine: Trạng thái Checkpoint",
+		zap.Int("total_endpoints", totalEndpoints),
+		zap.Int("already_completed", totalEndpoints-totalPending),
+		zap.Int("pending_to_scan", totalPending))
+
+	if totalPending == 0 {
+		logger.Log.Info("Engine: Mọi Endpoint đều đã được quét từ phiên trước. Hoàn tất sớm!")
+		_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusCompleted)
+		return nil
+	}
+
+	numWorkers := 10
+	if totalPending < numWorkers {
+		numWorkers = totalPending
+	}
+
+	logger.Log.Info("Engine: Bắt đầu phân phối Job vào Global Pool", zap.Int("endpoints", totalPending))
+
+	// Tạo kênh nhận kết quả cục bộ cho riêng phiên quét này
+	resultCh := make(chan pool.Result, totalPending)
+
+	go func() {
+		// Ném toàn bộ bề mặt tấn công vào Global Pool
+		for _, ep := range pendingEndpoints {
+			pool.GlobalPool.AddJob(pool.Job{
+				ScanID:     scanID,
+				Endpoint:   ep,
+				Cookies:    scanCfg.Cookies,
+				SqliRule:   sqliRule,
+				XssRule:    xssRule,
+				HeaderRule: headerRule,
+				ResultCh:   resultCh,
+				Ctx:        ctx,
+				Limiter:    limiter,
+			})
+		}
+	}()
+
+	var totalVulns int
+	// Đứng chờ Worker trong Global Pool làm xong và báo về (Chờ đúng tổng số Endpoint)
+	for i := 0; i < totalPending; i++ {
+		result := <-resultCh
+		for _, v := range result.Vulnerabilities {
+			vulnToSave := v
+			logger.Log.Info("Engine: Fuzzer phát hiện lỗ hổng",
+				zap.String("type", vulnToSave.Type),
+				zap.String("severity", vulnToSave.Severity),
+				zap.String("url", vulnToSave.URL),
+				zap.String("param", vulnToSave.Parameter),
+				zap.String("payload", vulnToSave.Payload), // Bật lên nếu muốn soi payload
+			)
+			err := e.repo.CreateVulnerability(ctx, &vulnToSave)
+			if err != nil {
+				// Ép kiểu lỗi về pq.Error và check mã 23505 (Unique Violation)
+				if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23505" {
+					logger.Log.Debug("Engine: Bỏ qua lưu lỗi trùng lặp (Đã tồn tại trong DB)",
+						zap.String("type", vulnToSave.Type),
+						zap.String("url", vulnToSave.URL),
+						zap.String("param", vulnToSave.Parameter),
+					)
+				} else {
+					logger.Log.Error("Engine: Lỗi System khi lưu Database", zap.Error(err), zap.String("scan_id", scanID.String()))
+				}
+			} else {
+				totalVulns++
+
+				// Gộp logic metrics, chỉ gọi 1 lần ở bên ngoài để đếm mọi lỗi
+				metrics.TotalVulnerabilitiesFound.WithLabelValues(vulnToSave.Severity, vulnToSave.Type).Inc()
+				logger.Log.Info("Engine: Lưu DB thành công", zap.String("vuln_id", vulnToSave.ID.String()), zap.String("type", vulnToSave.Type))
+
+				if vulnToSave.Severity == "High" || vulnToSave.Severity == "Critical" || vulnToSave.Severity == "Medium" {
+					vulnEvent := domain.VulnerabilityEvent{
+						ScanID:    scanID,
+						Type:      vulnToSave.Type,
+						Severity:  vulnToSave.Severity,
+						URL:       vulnToSave.URL,
+						Parameter: vulnToSave.Parameter,
+						Message:   "CẢNH BÁO: Phát hiện " + vulnToSave.Type + " tại tham số [" + vulnToSave.Parameter + "]",
+						Timestamp: time.Now(),
+					}
+					_ = e.producer.PublishMessage("vuln-events", vulnEvent)
+				}
+			}
+		}
+		myredis.Client.SAdd(ctx, checkpointKey, result.Endpoint.GenerateHash())
+		myredis.Client.Expire(ctx, checkpointKey, 7*24*time.Hour) // Dọn rác Redis sau 7 ngày
+	}
+	close(resultCh) // Giải phóng kênh sau khi nhận đủ hàng
+
+	logger.Log.Info("Engine: Hoàn thành quét lỗ hổng", zap.Int("total_vulnerabilities_saved", totalVulns))
+
+	_ = e.repo.UpdateScanSummary(ctx, scanID.String(), totalEndpoints, totalVulns)
+	_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusCompleted)
+
+	myredis.Client.Del(ctx, checkpointKey)
+	return nil
+}
+
+func (e *ScanEngine) isSessionValid(targetURL string, cookies map[string]string) bool {
+	if len(cookies) == 0 {
+		return true
+	}
+	// client := &http.Client{
+	// 	Timeout: 5 * time.Second,
+	// 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	// 		return http.ErrUseLastResponse
+	// 	},
+	// }
+	client := httpclient.GlobalClient
+	req, _ := http.NewRequest("GET", targetURL, nil)
+	for k, v := range cookies {
+		req.AddCookie(&http.Cookie{Name: k, Value: v})
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect {
+		loc := resp.Header.Get("Location")
+		if strings.Contains(strings.ToLower(loc), "login") {
+			return false
+		}
+	}
+	if resp.StatusCode == http.StatusOK {
+		bodyBytes, err := io.ReadAll(resp.Body)
+
+		if err == nil {
+			bodyStr := strings.ToLower(string(bodyBytes))
+			if strings.Contains(bodyStr, "type=\"password\"") || strings.Contains(bodyStr, "name=\"password\"") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// performLogin: Thực hiện kịch bản GET (lấy CSRF token) -> POST (Đăng nhập)
+func (e *ScanEngine) performLogin(ctx context.Context, loginCfg *LoginConfig) (map[string]string, error) {
+	client := httpclient.GlobalClient // Tận dụng Client tối ưu
+	extractedCookies := make(map[string]string)
+
+	// TRUY CẬP TRANG ĐỂ LẤY TOKEN CSRF
+	reqGet, _ := http.NewRequestWithContext(ctx, "GET", loginCfg.URL, nil)
+	respGet, err := client.Do(reqGet)
+	if err != nil {
+		return nil, fmt.Errorf("lỗi truy cập trang login: %v", err)
+	}
+	defer respGet.Body.Close()
+
+	// Lưu cookie PHPSESSID được cấp ở lần chạm mặt đầu tiên
+	for _, cookie := range respGet.Cookies() {
+		extractedCookies[cookie.Name] = cookie.Value
+	}
+
+	bodyBytes, _ := io.ReadAll(respGet.Body)
+	bodyString := string(bodyBytes)
+
+	// ENTERPRISE: Dùng Regex bao chuẩn để bắt CSRF Token (Chấp cả nháy đơn/nháy kép)
+	userToken := ""
+	re := regexp.MustCompile(`name=['"]user_token['"]\s*value=['"]([^'"]+)['"]`)
+	matches := re.FindStringSubmatch(bodyString)
+	if len(matches) > 1 {
+		userToken = matches[1]
+		logger.Log.Debug("Auto-Login: Bóc tách thành công CSRF Token", zap.String("token", userToken))
+	} else {
+		logger.Log.Warn("Auto-Login: Không tìm thấy CSRF Token trong mã HTML!")
+	}
+
+	// --- PHA 2: BẮN FORM ĐĂNG NHẬP ---
+	form := url.Values{}
+	form.Add("username", loginCfg.Username)
+	form.Add("password", loginCfg.Password)
+	form.Add("Login", "Login") // Phải có trường này DVWA mới chịu
+	if userToken != "" {
+		form.Add("user_token", userToken)
+	}
+
+	reqPost, _ := http.NewRequestWithContext(ctx, "POST", loginCfg.URL, strings.NewReader(form.Encode()))
+	reqPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	// Gắn cookie PHPSESSID vừa lấy được ở Pha 1 vào lệnh POST này
+	for k, v := range extractedCookies {
+		reqPost.AddCookie(&http.Cookie{Name: k, Value: v})
+	}
+
+	respPost, err := client.Do(reqPost)
+	if err != nil {
+		return nil, fmt.Errorf("lỗi POST đăng nhập: %v", err)
+	}
+	defer respPost.Body.Close()
+
+	// Cập nhật lại Cookie nếu Server cấp Cookie mới
+	for _, cookie := range respPost.Cookies() {
+		extractedCookies[cookie.Name] = cookie.Value
+	}
+
+	if respPost.StatusCode != http.StatusFound && respPost.StatusCode != http.StatusTemporaryRedirect {
+		return nil, fmt.Errorf("server không phản hồi 302. HTTP Code: %d", respPost.StatusCode)
+	}
+
+	loc := respPost.Header.Get("Location")
+	logger.Log.Debug("Auto-Login: Đang bị điều hướng...", zap.String("Location", loc))
+
+	if strings.Contains(strings.ToLower(loc), "login") {
+		return nil, fmt.Errorf("đăng nhập thất bại (Bị đuổi về trang login). Khả năng cao do sai Pass hoặc DVWA chưa Create Database")
+	}
+
+	return extractedCookies, nil
+}
+===== ./internal/worker/pool/pool.go =====
+package pool
+
+import (
+	"context"
+	"sync"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/metrics"
+	"github.com/dongockien/web-security-scanner/pkg/scanner"
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+	"golang.org/x/time/rate"
+)
+
+// GlobalPool là biến toàn cục dùng chung cho toàn bộ Worker Server
+var GlobalPool *WorkerPool
+
+// Job giờ đây mang theo toàn bộ hành trang của riêng nó (Tách biệt ngữ cảnh)
+type Job struct {
+	ScanID     uuid.UUID
+	Endpoint   domain.Endpoint
+	Cookies    map[string]string   // Di chuyển từ Pool xuống Job
+	SqliRule   *scanner.ScanRule   // Di chuyển từ Pool xuống Job
+	XssRule    *scanner.ScanRule   // Di chuyển từ Pool xuống Job
+	HeaderRule *scanner.HeaderRule // Di chuyển từ Pool xuống Job
+	ResultCh   chan<- Result       // Kênh hứng kết quả của riêng từng phiên quét
+	Ctx        context.Context     // Context để có thể hủy ngang (Cancel)
+	Limiter    *rate.Limiter
+}
+
+type Result struct {
+	Endpoint        domain.Endpoint
+	TargetURL       string
+	Vulnerabilities []domain.Vulnerability
+}
+
+type WorkerPool struct {
+	numWorkers int
+	jobCh      chan Job
+	wg         sync.WaitGroup
+}
+
+// InitGlobalPool khởi tạo một lần duy nhất khi chạy Worker
+func InitGlobalPool(numWorkers int) {
+	if numWorkers <= 0 {
+		numWorkers = 10 // Fallback an toàn nếu thiếu config
+	}
+	GlobalPool = &WorkerPool{
+		numWorkers: numWorkers,
+		jobCh:      make(chan Job, 10000), // Buffer lớn để chứa job từ nhiều scan
+	}
+	GlobalPool.start()
+}
+
+func (p *WorkerPool) start() {
+	for i := 0; i < p.numWorkers; i++ {
+		p.wg.Add(1)
+		go p.worker()
+	}
+	logger.Log.Info("Global Worker Pool đã khởi động", zap.Int("workers", p.numWorkers))
+}
+
+func (p *WorkerPool) worker() {
+	defer p.wg.Done()
+
+	// Bắt lỗi Panic để không làm sập toàn bộ Worker
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Log.Error("CRITICAL: Worker bị Panic (Crash) nhưng đã được cứu sống!", zap.Any("lỗi", r))
+		}
+	}()
+
+	for job := range p.jobCh {
+		var allVulns []domain.Vulnerability
+
+		// Sử dụng Context, Cookie và Rules từ chính Job đó (Không dùng chung)
+		// 1. Quét Header trước (Cực nhanh, không ảnh hưởng server)
+		headerVulns := scanner.CheckSecurityHeaders(job.Ctx, job.Endpoint.URL, job.ScanID, job.Cookies, job.HeaderRule)
+		allVulns = append(allVulns, headerVulns...)
+
+		// 2. Quét XSS tiếp theo (Nhanh, cần server phản hồi bình thường)
+		xssVulns := scanner.CheckXSS(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.XssRule, job.Limiter)
+		allVulns = append(allVulns, xssVulns...)
+
+		// 3. Quét SQLi cuối cùng (Nặng nề, chứa SLEEP làm treo DB)
+		sqliVulns := scanner.CheckSQLInjection(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.SqliRule, job.Limiter)
+		allVulns = append(allVulns, sqliVulns...)
+
+		// Gửi kết quả về kênh của phiên quét đang đợi
+		job.ResultCh <- Result{
+			Endpoint:        job.Endpoint,
+			TargetURL:       job.Endpoint.URL,
+			Vulnerabilities: allVulns,
+		}
+		metrics.WorkerJobsProcessed.Inc()
+	}
+}
+
+func (p *WorkerPool) AddJob(job Job) {
+	p.jobCh <- job
+}
+
+func (p *WorkerPool) Stop() {
+	close(p.jobCh)
+	p.wg.Wait()
+}
+===== ./internal/worker/scan_consumer.go =====
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/IBM/sarama"
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/internal/worker/engine"
+	"github.com/dongockien/web-security-scanner/pkg/kafka"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"go.uber.org/zap"
+)
+
+type ScanConsumerHandler struct {
+	engine   *engine.ScanEngine
+	producer kafka.Producer
+}
+
+func NewScanConsumerHandler(eng *engine.ScanEngine, prod kafka.Producer) *ScanConsumerHandler {
+	return &ScanConsumerHandler{
+		engine:   eng,
+		producer: prod,
+	}
+}
+
+func (h *ScanConsumerHandler) Setup(sarama.ConsumerGroupSession) error {
+	logger.Log.Info("Kafka Worker: Đã kết nối session, sẵn sàng nhận Job")
+	return nil
+}
+
+func (h *ScanConsumerHandler) Cleanup(sarama.ConsumerGroupSession) error {
+	logger.Log.Info("Kafka Worker: Tạm ngưng session")
+	return nil
+}
+
+func (h *ScanConsumerHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	for message := range claim.Messages() {
+		var event domain.ScanJobEvent
+		err := json.Unmarshal(message.Value, &event)
+		if err != nil {
+			logger.Log.Error("Lỗi parse message từ kafka", zap.Error(err))
+			session.MarkMessage(message, "")
+			continue
+		}
+		logger.Log.Info("Worker nhận được lệnh quét từ Kafka!", zap.String("scan_id", event.ScanID.String()))
+		maxRetries := 3
+		var runErr error
+		for attempt := 1; attempt <= maxRetries; attempt++ {
+			runErr = h.engine.Run(context.Background(), event.ScanID, event.TargetURL, event.Config)
+			if runErr == nil {
+				break // Thành công thì thoát vòng lặp Retry ngay
+			}
+
+			logger.Log.Warn("Engine quét gặp sự cố, chuẩn bị thử lại...",
+				zap.Int("lần_thử", attempt),
+				zap.Error(runErr),
+			)
+
+			// Nghỉ ngơi trước khi thử lại (Exponential Backoff: 2s, 4s, 6s...)
+			time.Sleep(time.Duration(attempt*2) * time.Second)
+		}
+
+		// NẾU THẤT BẠI CẢ 3 LẦN: Đẩy vào Dead-Letter Queue
+		if runErr != nil {
+			logger.Log.Error("ĐÃ THẤT BẠI CẢ 3 LẦN. Đẩy Job vào DLQ (scan-jobs-dlq)", zap.String("scan_id", event.ScanID.String()))
+
+			dlqMessage := map[string]interface{}{
+				"original_event": event,
+				"error_reason":   runErr.Error(),
+				"failed_at":      time.Now(),
+			}
+
+			_ = h.producer.PublishMessage("scan-jobs-dlq", dlqMessage)
+		}
+
+		// Dù thành công hay đã đẩy vào DLQ, ta đều có thể an toàn mark message để nhận Job tiếp theo
+		session.MarkMessage(message, "")
+	}
+	return nil
+}
+===== ./migrations/000001_init_schema.down.sql =====
+DROP TABLE IF EXISTS vulnerabilities;
+
+DROP TABLE IF EXISTS scans;
+
+DROP TABLE IF EXISTS users;===== ./migrations/000001_init_schema.up.sql =====
+-- Kích hoạt extension để tự động tạo mã UUID
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- 1. Bảng quản lý người dùng (PHỤC VỤ LOGIN VÀ PHÂN QUYỀN)
+CREATE TABLE IF NOT EXISTS users (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4 (),
+    username VARCHAR(100) UNIQUE NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    role VARCHAR(50) DEFAULT 'user',
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 2. Bảng quản lý các phiên quét (Scans)
+CREATE TABLE IF NOT EXISTS scans (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4 (),
+    user_id UUID REFERENCES users (id) ON DELETE SET NULL, -- Liên kết với user đã bấm quét
+    target_url TEXT NOT NULL,
+    status VARCHAR(50) NOT NULL DEFAULT 'pending',
+    config JSONB NOT NULL DEFAULT '{}',
+    total_urls_crawled INT DEFAULT 0,
+    total_vulnerabilities INT DEFAULT 0,
+    started_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 3. Bảng lưu trữ chi tiết các lỗ hổng tìm thấy (Vulnerabilities)
+CREATE TABLE IF NOT EXISTS vulnerabilities (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4 (),
+    scan_id UUID NOT NULL REFERENCES scans (id) ON DELETE CASCADE,
+    type VARCHAR(100) NOT NULL,
+    cwe VARCHAR(50), -- BỔ SUNG CỘT CWE CHUẨN QUỐC TẾ
+    severity VARCHAR(20) NOT NULL,
+    url TEXT NOT NULL,
+    parameter VARCHAR(255),
+    payload TEXT,
+    evidence TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 4. BỘ INDEX TỐI ƯU TỐC ĐỘ (THEO LỜI KHUYÊN REVIEWER)
+CREATE INDEX IF NOT EXISTS idx_scans_user_id ON scans (user_id);
+
+CREATE INDEX IF NOT EXISTS idx_scans_status ON scans (status);
+
+CREATE INDEX IF NOT EXISTS idx_scans_created_at ON scans (created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_vulns_scan_id ON vulnerabilities (scan_id);
+
+CREATE INDEX IF NOT EXISTS idx_vulns_type ON vulnerabilities(type);
+
+CREATE INDEX IF NOT EXISTS idx_vulns_severity ON vulnerabilities (severity);
+
+-- 5. UNIQUE INDEX: Chống worker lưu trùng 1 lỗi nhiều lần tại cùng 1 vị trí
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vulns_unique ON vulnerabilities (
+    scan_id,
+    url,
+    parameter,
+    payload
+);===== ./pkg/auth/jwt.go =====
+package auth
+
+import (
+	"errors"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+type Claims struct {
+	UserID   string `json:"user_id"`
+	Username string `json:"username"`
+	Role     string `json:"role"`
+	jwt.RegisteredClaims
+}
+
+func GenerateToken(userID string, username string, role string, secret string) (string, error) {
+	expirationTime := time.Now().Add(24 * time.Hour)
+
+	claims := &Claims{
+		UserID:   userID,
+		Username: username,
+		Role:     role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expirationTime),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	return token.SignedString([]byte(secret))
+}
+
+func ValidateToken(tokenString string, secret string) (*Claims, error) {
+	claims := &Claims{}
+
+	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
+		return []byte(secret), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !token.Valid {
+		return nil, errors.New("token không hợp lệ")
+	}
+	return claims, nil
+}
+===== ./pkg/config/config.go =====
+package config
+
+import (
+	"github.com/spf13/viper"
+)
+
+type Config struct {
+	ServerPort string `mapstructure:"SERVER_PORT"`
+	ServerMode string `mapstructure:"SERVER_MODE"`
+
+	DBHost     string `mapstructure:"DB_HOST"`
+	DBPort     string `mapstructure:"DB_PORT"`
+	DBUser     string `mapstructure:"DB_USER"`
+	DBPassword string `mapstructure:"DB_PASSWORD"`
+	DBName     string `mapstructure:"DB_NAME"`
+	DBSSLMode  string `mapstructure:"DB_SSLMODE"`
+
+	RedisHost     string `mapstructure:"REDIS_HOST"`
+	RedisPort     string `mapstructure:"REDIS_PORT"`
+	RedisPassword string `mapstructure:"REDIS_PASSWORD"`
+
+	KafkaBrokers    string `mapstructure:"KAFKA_BROKERS"`
+	JWTSecret       string `mapstructure:"JWT_SECRET"`
+	WorkerPoolSize  int    `mapstructure:"WORKER_POOL_SIZE"`
+	MaxConnsPerHost int    `mapstructure:"MAX_CONNS_PER_HOST"`
+}
+
+func LoadConfig(path string) (*Config, error) {
+	viper.AddConfigPath(path)
+	viper.SetConfigName(".env")
+	viper.SetConfigType("env")
+
+	viper.AutomaticEnv()
+
+	err := viper.ReadInConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	var config Config
+	err = viper.Unmarshal(&config)
+	if err != nil {
+		return nil, err
+	}
+
+	return &config, nil
+}
+===== ./pkg/crawler/crawler.go =====
+package crawler
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/metrics"
+	myredis "github.com/dongockien/web-security-scanner/pkg/redis"
+	"github.com/gocolly/colly"
+	"github.com/gocolly/colly/extensions"
+	"go.uber.org/zap"
+)
+
+func normalizeURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL // Nếu lỗi parse, trả về nguyên gốc để hệ thống tự xử lý sau
+	}
+	u.Fragment = "" // Tước bỏ hoàn toàn dấu neo (#)
+	return u.String()
+}
+
+// RunCrawler cào toàn bộ URL và bóc tách các tham số (Endpoint) có khả năng bị tấn công
+func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[string]string, excludePaths []string, ignoreRobots bool) ([]domain.Endpoint, error) {
+	var endpoints []domain.Endpoint
+	var mu sync.Mutex
+
+	var urlCount int32
+	const maxURLs = 500
+	parsedURL, err := url.Parse(targetURL)
+	if err != nil {
+		return nil, err
+	}
+
+	hostWithPort := parsedURL.Host
+	hostWithoutPort := parsedURL.Hostname()
+
+	c := colly.NewCollector(
+		colly.MaxDepth(maxDepth),
+		colly.Async(true),
+		colly.AllowedDomains(hostWithPort, hostWithoutPort),
+	)
+
+	// Áp dụng công tắc VIP (Xóa bỏ dòng gán = false vô lý)
+	c.IgnoreRobotsTxt = ignoreRobots
+
+	extensions.RandomUserAgent(c)
+
+	c.SetRequestTimeout(60 * time.Second)
+
+	c.Limit(&colly.LimitRule{
+		DomainGlob:  "*",
+		Parallelism: 5,
+		RandomDelay: 1 * time.Second,
+	})
+
+	if len(excludePaths) > 0 {
+		var regexps []*regexp.Regexp
+		for _, p := range excludePaths {
+			re, err := regexp.Compile(".*" + p + ".*")
+			if err == nil {
+				regexps = append(regexps, re)
+			}
+		}
+		c.DisallowedURLFilters = regexps
+	}
+
+	c.OnError(func(r *colly.Response, err error) {
+		logger.Log.Warn("Crawler gặp trở ngại", zap.String("url", r.Request.URL.String()), zap.Error(err))
+	})
+
+	c.OnResponse(func(r *colly.Response) {
+		logger.Log.Info("Crawler tải trang", zap.String("url", r.Request.URL.String()), zap.Int("status", r.StatusCode))
+	})
+
+	// BỘ LỌC 1: Ngăn Colly tải lại cùng một URL và chặn vòng lặp vô tận
+	c.OnRequest(func(r *colly.Request) {
+		currentCount := atomic.AddInt32(&urlCount, 1)
+		if currentCount > maxURLs {
+			logger.Log.Warn("Crawler đã đạt giới hạn an toàn, tự động ngắt để chuyển sang Quét", zap.String("url", r.URL.String()))
+			r.Abort()
+			return
+		}
+		if len(cookies) > 0 {
+			cookieStr := ""
+			for k, v := range cookies {
+				cookieStr += k + "=" + v + "; "
+			}
+			cookieStr = strings.TrimSuffix(cookieStr, "; ")
+			r.Headers.Set("Cookie", cookieStr)
+		}
+		ctx := context.Background()
+		link := r.URL.String()
+		redisKey := fmt.Sprintf("scan:%s:visited_urls", scanID)
+
+		added, err := myredis.Client.SAdd(ctx, redisKey, link).Result()
+		if err == nil && added > 0 {
+			myredis.Client.Expire(ctx, redisKey, 24*time.Hour)
+		} else {
+			r.Abort() // Đã cào rồi thì bỏ qua
+		}
+	})
+
+	// Hàm Helper: Lưu Endpoint và dùng Redis để lọc các Endpoint trùng lặp cấu trúc
+	addEndpoint := func(ep domain.Endpoint) {
+		ep.URL = normalizeURL(ep.URL)
+		ctx := context.Background()
+		hash := ep.GenerateHash() // Băm cấu trúc URL + Method + Params
+		redisKey := fmt.Sprintf("scan:%s:endpoints", scanID)
+
+		// BỘ LỌC REDIS 2: Chỉ lưu Endpoint nếu cấu trúc hash này chưa từng xuất hiện
+		added, err := myredis.Client.SAdd(ctx, redisKey, hash).Result()
+		if err == nil && added > 0 {
+			mu.Lock()
+			endpoints = append(endpoints, ep)
+			mu.Unlock()
+			myredis.Client.Expire(ctx, redisKey, 24*time.Hour)
+			logger.Log.Debug("Phát hiện bề mặt tấn công mới", zap.String("url", ep.URL), zap.String("method", ep.Method), zap.Int("params_count", len(ep.Params)))
+		}
+	}
+
+	if parsedURL.RawQuery != "" {
+		var seedParams []string
+		for key := range parsedURL.Query() {
+			seedParams = append(seedParams, key)
+		}
+		addEndpoint(domain.Endpoint{
+			URL:           targetURL,
+			Method:        "GET",
+			Params:        seedParams,
+			ContentType:   "",
+			PayloadFormat: domain.FormatQuery,
+			IsMutating:    false,
+		})
+	}
+
+	// LOGIC MỚI 1: Bóc tách thẻ Form để lấy tham số POST/GET
+	c.OnHTML("form", func(e *colly.HTMLElement) {
+		action := e.Attr("action")
+		method := strings.ToUpper(e.Attr("method"))
+		if method == "" {
+			method = "GET"
+		}
+
+		var absoluteURL string
+		if action == "" || strings.HasPrefix(action, "#") {
+			absoluteURL = e.Request.URL.String()
+		} else {
+			absoluteURL = e.Request.AbsoluteURL(action)
+		}
+
+		if absoluteURL == "" {
+			return
+		}
+
+		var params []string
+		e.ForEach("input, textarea, select", func(_ int, el *colly.HTMLElement) {
+			name := el.Attr("name")
+			if name != "" {
+				params = append(params, name)
+			}
+		})
+
+		payloadFormat := domain.FormatFormData
+		contentType := "application/x-www-form-urlencoded"
+
+		// Nếu Form là GET, dữ liệu phải được truyền qua URL (Query) chứ không phải Body
+		if method == "GET" {
+			payloadFormat = domain.FormatQuery
+			contentType = ""
+		}
+
+		addEndpoint(domain.Endpoint{
+			URL:           absoluteURL,
+			Method:        method,
+			Params:        params,
+			ContentType:   contentType,
+			PayloadFormat: payloadFormat,
+			IsMutating:    method != "GET",
+		})
+	})
+
+	// LOGIC 2: Phân tích link a[href] để lấy tham số Query String và đi tiếp
+	c.OnHTML("a[href]", func(e *colly.HTMLElement) {
+		link := e.Request.AbsoluteURL(e.Attr("href"))
+		if link != "" {
+			e.Request.Visit(link)
+
+			u, err := url.Parse(link)
+			// BẢN VÁ ENTERPRISE (IN-SCOPE CHECK):
+			// Chỉ thêm Endpoint nếu link đó thuộc về tên miền mục tiêu (Domain của targetURL)
+			if err == nil && u.RawQuery != "" && (u.Hostname() == hostWithoutPort || u.Host == hostWithPort) {
+				var params []string
+				for key := range u.Query() {
+					params = append(params, key)
+				}
+				addEndpoint(domain.Endpoint{
+					URL:           link,
+					Method:        "GET",
+					Params:        params,
+					ContentType:   "",
+					PayloadFormat: domain.FormatQuery,
+					IsMutating:    false,
+				})
+			}
+		}
+	})
+	logger.Log.Info("Crawler bắt đầu xâm nhập", zap.String("target", targetURL))
+
+	// FIX 2: Phát lệnh Visit ở cuối cùng và in log đúng chuẩn của Reviewer
+	err = c.Visit(targetURL)
+	if err != nil {
+		if strings.Contains(err.Error(), "blocked by robots.txt") {
+			logger.Log.Warn("Crawler bị chặn bởi robots.txt của máy chủ!", zap.String("target", targetURL))
+			logger.Log.Info("Mẹo: Hãy set 'ignore_robots': true trong Config nếu bạn đang kiểm thử nội bộ có sự cho phép.")
+		} else {
+			logger.Log.Error("Crawler không thể truy cập trang gốc", zap.Error(err))
+		}
+		return nil, err
+	}
+
+	c.Wait()
+	metrics.UrlsCrawledTotal.Add(float64(len(endpoints)))
+	return endpoints, nil
+}
+===== ./pkg/httpclient/client.go =====
+package httpclient
+
+import (
+	"crypto/tls"
+	"net/http"
+	"time"
+)
+
+var GlobalClient *http.Client
+
+func init() {
+	transport := &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 20,
+		MaxConnsPerHost:     20,
+		IdleConnTimeout:     90 * time.Second,
+		DisableKeepAlives:   false,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true,
+		},
+	}
+	GlobalClient = &http.Client{
+		Transport: transport,
+		Timeout:   15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+===== ./pkg/kafka/consumer.go =====
+package kafka
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/IBM/sarama"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"go.uber.org/zap"
+)
+
+type Consumer interface {
+	Start(ctx context.Context, topics []string, handler sarama.ConsumerGroupHandler) error
+	Close() error
+}
+
+type saramaConsumer struct {
+	client sarama.ConsumerGroup
+}
+
+func NewConsumer(brokers []string, groupID string) (Consumer, error) {
+	config := sarama.NewConfig()
+	config.Consumer.Return.Errors = true
+	config.Consumer.Offsets.Initial = sarama.OffsetOldest
+
+	client, err := sarama.NewConsumerGroup(brokers, groupID, config)
+	if err != nil {
+		return nil, fmt.Errorf("lỗi khởi tạo Kafka consumer group: %w", err)
+	}
+	return &saramaConsumer{client: client}, nil
+}
+
+func (c *saramaConsumer) Start(ctx context.Context, topics []string, handler sarama.ConsumerGroupHandler) error {
+	for {
+		if err := c.client.Consume(ctx, topics, handler); err != nil {
+			logger.Log.Error("Lỗi trong quá trình consume", zap.Error(err))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
+func (c *saramaConsumer) Close() error {
+	return c.client.Close()
+}
+===== ./pkg/kafka/producer.go =====
+package kafka
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/IBM/sarama"
+)
+
+type Producer interface {
+	PublishMessage(topic string, message interface{}) error
+	Close() error
+}
+
+type saramaProducer struct {
+	syncProducer sarama.SyncProducer
+}
+
+func NewProducer(brokers []string) (Producer, error) {
+	config := sarama.NewConfig()
+	config.Producer.Return.Successes = true
+	config.Producer.RequiredAcks = sarama.WaitForAll
+	config.Producer.Retry.Max = 5
+
+	producer, err := sarama.NewSyncProducer(brokers, config)
+	if err != nil {
+		return nil, fmt.Errorf("không thể khởi tạo Kadocker-compose downfka producer: %w", err)
+	}
+	return &saramaProducer{syncProducer: producer}, nil
+}
+
+func (p *saramaProducer) PublishMessage(topic string, message interface{}) error {
+	bytes, err := json.Marshal(message)
+	if err != nil {
+		return fmt.Errorf("lỗi marshal message: %w", err)
+	}
+
+	msg := &sarama.ProducerMessage{
+		Topic: topic,
+		Value: sarama.StringEncoder(bytes),
+	}
+	_, _, err = p.syncProducer.SendMessage(msg)
+	return err
+}
+
+func (p *saramaProducer) Close() error {
+	return p.syncProducer.Close()
+}
+===== ./pkg/logger/logger.go =====
+package logger
+
+import (
+	"os"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+)
+
+var Log *zap.Logger
+
+func InitLogger(mode string) {
+	var config zap.Config
+	if mode == "development" {
+		config = zap.NewDevelopmentConfig()
+
+		config.EncoderConfig.EncodeLevel = zapcore.CapitalColorLevelEncoder
+	} else {
+		config = zap.NewProductionConfig()
+	}
+
+	config.OutputPaths = []string{"stdout"}
+	logger, err := config.Build()
+	if err != nil {
+		os.Exit(1)
+	}
+	Log = logger
+
+	zap.ReplaceGlobals(logger)
+}
+===== ./pkg/metrics/prometheus.go =====
+package metrics
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+)
+
+var (
+	TotalScansCreated = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_total_scans_created",
+		Help: "Tổng số phiên quét (Scan) đã được khởi tạo",
+	})
+
+	TotalVulnerabilitiesFound = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "scanner_vulnerabilities_found_total",
+		Help: "Tổng số lỗ hổng bảo mật được phát hiện (phân loại theo mức độ và loại)",
+	}, []string{"severity", "type"})
+
+	WorkerJobsProcessed = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_worker_jobs_processed_total",
+		Help: "Tổng số Endpoint đã được Worker Pool xử lý",
+	})
+
+	UrlsCrawledTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_urls_crawled_total",
+		Help: "Tổng số URL đã được Crawler bóc tách thành công",
+	})
+
+	VulnerabilitiesFoundTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_saved_vulnerabilities_total",
+		Help: "Tổng số lỗ hổng bảo mật (Unique) đã được lưu vào Database",
+	})
+)
+===== ./pkg/middleware/auth_middleware.go =====
+package middleware
+
+import (
+	"net/http"
+	"strings"
+
+	"github.com/dongockien/web-security-scanner/pkg/auth"
+	"github.com/gin-gonic/gin"
+)
+
+// JWTAuth là anh bảo vệ, chặn mọi request đi vào các API nhạy cảm
+func JWTAuth(secret string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		// 1. Yêu cầu khách xuất trình thẻ (Lấy header Authorization)
+		authHeader := c.GetHeader("Authorization")
+		if authHeader == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Truy cập bị từ chối: Thiếu token xác thực"})
+			return
+		}
+
+		// 2. Kiểm tra format thẻ xem có đúng chuẩn "Bearer <token>" không
+		parts := strings.Split(authHeader, " ")
+		if len(parts) != 2 || parts[0] != "Bearer" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Định dạng token không hợp lệ (Cần có chữ Bearer ở đầu)"})
+			return
+		}
+
+		tokenString := parts[1]
+
+		// 3. Mang thẻ đi soi chiếu (Xác thực chữ ký JWT)
+		claims, err := auth.ValidateToken(tokenString, secret)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Token đã hết hạn hoặc bị giả mạo"})
+			return
+		}
+
+		// 4. Nếu thẻ xịn, lưu tên khách vào bộ nhớ tạm (Context) để lỡ bên trong API cần dùng thì lấy ra
+		c.Set("user_id", claims.UserID)
+		c.Set("username", claims.Username)
+		c.Set("role", claims.Role)
+
+		// 5. Mở cửa cho khách đi tiếp vào bên trong (chạy vào Handler)
+		c.Next()
+	}
+}
+===== ./pkg/middleware/cors.go =====
+package middleware
+
+import (
+	"github.com/gin-gonic/gin"
+)
+
+// CORS là middleware xử lý lỗi Cross-Origin Resource Sharing cho API Server
+func CORS() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
+		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With")
+		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, PATCH, DELETE")
+
+		if c.Request.Method == "OPTIONS" {
+			c.AbortWithStatus(204)
+			return
+		}
+		c.Next()
+	}
+}
+===== ./pkg/middleware/rate_limit.go =====
+package middleware
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	goredis "github.com/redis/go-redis/v9"
+	"github.com/ulule/limiter/v3"
+	sredis "github.com/ulule/limiter/v3/drivers/store/redis"
+)
+
+func RateLimit(redisClient *goredis.Client, rateStr string) gin.HandlerFunc {
+	rate, err := limiter.NewRateFromFormatted(rateStr)
+	if err != nil {
+		panic(err)
+	}
+
+	store, err := sredis.NewStoreWithOptions(redisClient, limiter.StoreOptions{
+		Prefix: "rate_limit_api:",
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	instance := limiter.New(store, rate)
+
+	return func(c *gin.Context) {
+		ip := c.ClientIP()
+		limitContext, err := instance.Get(c.Request.Context(), ip)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "Lỗi hệ thống Rate Limit"})
+			return
+		}
+
+		if limitContext.Reached {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"error": "Phát hiện dấu hiệu spam. Bạn thao tác quá nhanh, vui lòng thử lại sau 1 phút!",
+			})
+			return
+		}
+		c.Next()
+	}
+}
+===== ./pkg/postgres/postgres.go =====
+package postgres
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/pkg/config"
+	"github.com/jmoiron/sqlx"
+	_ "github.com/lib/pq"
+)
+
+func NewDB(cfg *config.Config) (*sqlx.DB, error) {
+	dsn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
+		cfg.DBHost,
+		cfg.DBPort,
+		cfg.DBUser,
+		cfg.DBPassword,
+		cfg.DBName,
+		cfg.DBSSLMode,
+	)
+
+	db, err := sqlx.Connect("postgres", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("Không thể kết nối database: %w", err)
+	}
+
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(25)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+
+	if err := db.Ping(); err != nil {
+		return nil, fmt.Errorf("Không thể ping database: %w", err)
+	}
+	return db, nil
+}
+===== ./pkg/redis/redis.go =====
+package redis
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/pkg/config"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
+)
+
+var Client *redis.Client
+
+func InitRedis(cfg *config.Config) error {
+	addr := fmt.Sprintf("%s:%s", cfg.RedisHost, cfg.RedisPort)
+
+	Client = redis.NewClient(&redis.Options{
+		Addr:     addr,
+		Password: cfg.RedisPassword,
+		DB:       0,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := Client.Ping(ctx).Result()
+	if err != nil {
+		logger.Log.Error("Không thể kết nối tới Redis", zap.Error(err), zap.String("address", addr))
+		return err
+	}
+
+	logger.Log.Info("Kết nối Redis Cache thành công!", zap.String("address", addr))
+	return nil
+}
+
+func Close() error {
+	if Client != nil {
+		return Client.Close()
+	}
+	return nil
+}
+===== ./pkg/scanner/header.go =====
+package scanner
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/httpclient"
+	"github.com/dongockien/web-security-scanner/pkg/util"
+	"github.com/google/uuid"
+)
+
+func CheckSecurityHeaders(ctx context.Context, targetURL string, scanID uuid.UUID, cookies map[string]string, rule *HeaderRule) []domain.Vulnerability {
+	var vulns []domain.Vulnerability
+	// client := &http.Client{Timeout: 10 * time.Second}
+	client := httpclient.GlobalClient
+
+	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
+	if err != nil {
+		return vulns
+	}
+
+	req.Header.Set("User-Agent", util.GetRandomUserAgent())
+	for k, v := range cookies {
+		req.AddCookie(&http.Cookie{Name: k, Value: v})
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return vulns
+	}
+	defer resp.Body.Close()
+
+	for headerName, checkDetails := range rule.Checks {
+		if resp.Header.Get(headerName) == "" {
+			vulns = append(vulns, domain.Vulnerability{
+				ID:        uuid.New(),
+				ScanID:    scanID,
+				Type:      rule.Type,
+				CWE:       checkDetails.CWE,
+				Severity:  rule.Severity,
+				URL:       targetURL,
+				Evidence:  checkDetails.Evidence,
+				CreatedAt: time.Now(),
+			})
+		}
+	}
+	return vulns
+}
+===== ./pkg/scanner/rule.go =====
+package scanner
+
+import (
+	"encoding/json"
+	"os"
+)
+
+// ScanRule dùng chung cho SQLi và XSS
+type ScanRule struct {
+	Name       string            `json:"name"`
+	Type       string            `json:"type"`
+	CWE        string            `json:"cwe"`
+	Severity   string            `json:"severity"`
+	Payloads   []string          `json:"payloads"`
+	Signatures []string          `json:"signatures"`
+	FuzzParams map[string]string `json:"fuzz_params"`
+}
+
+// Cấu trúc dành riêng cho Security Headers
+type HeaderCheck struct {
+	CWE      string `json:"cwe"`
+	Evidence string `json:"evidence"`
+}
+
+type HeaderRule struct {
+	Name     string                 `json:"name"`
+	Type     string                 `json:"type"`
+	Severity string                 `json:"severity"`
+	Checks   map[string]HeaderCheck `json:"checks"`
+}
+
+func LoadRuleFromFile(filepath string) (*ScanRule, error) {
+	file, err := os.ReadFile(filepath)
+	if err != nil {
+		return nil, err
+	}
+	var rule ScanRule
+	err = json.Unmarshal(file, &rule)
+	return &rule, err
+}
+
+func LoadHeaderRuleFromFile(filepath string) (*HeaderRule, error) {
+	file, err := os.ReadFile(filepath)
+	if err != nil {
+		return nil, err
+	}
+	var rule HeaderRule
+	err = json.Unmarshal(file, &rule)
+	return &rule, err
+}
+===== ./pkg/scanner/sqli.go =====
+package scanner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/httpclient"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/util"
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+	"golang.org/x/time/rate"
+)
+
+// customPayloadEncodeSQLi mã hóa chuẩn HTTP nhưng giữ nguyên vũ khí SQLi/XSS
+func customPayloadEncodeSQLi(payload string) string {
+	safe := url.QueryEscape(payload)
+	safe = strings.ReplaceAll(safe, "%27", "'")  // Nháy đơn
+	safe = strings.ReplaceAll(safe, "%22", "\"") // Nháy kép
+	safe = strings.ReplaceAll(safe, "%3C", "<")  // Mở thẻ HTML
+	safe = strings.ReplaceAll(safe, "%3E", ">")  // Đóng thẻ HTML
+	safe = strings.ReplaceAll(safe, "%3B", ";")  // Dấu chấm phẩy
+	safe = strings.ReplaceAll(safe, "%2D", "-")  // Dấu trừ
+	return safe
+}
+
+func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, limiter *rate.Limiter) []domain.Vulnerability {
+	var vulns []domain.Vulnerability
+	var mu sync.Mutex // Khoá an toàn khi nhiều Goroutine cùng lúc phát hiện lỗi
+
+	u, err := url.Parse(ep.URL)
+	if err != nil {
+		return vulns
+	}
+
+	// 1. TẠO TẬP HỢP THAM SỐ (Hợp nhất từ đa nguồn)
+	fuzzTargets := url.Values{}
+
+	for k, v := range u.Query() {
+		fuzzTargets[k] = v
+	}
+
+	// BẢN VÁ ENTERPRISE: Heuristic Parameter Filtering (Chống tự hủy)
+	// Danh sách các từ khóa "cấm kỵ" không bao giờ được phép Fuzzing để bảo vệ trạng thái hệ thống
+	blacklistParams := []string{"password", "pass", "pwd", "token", "csrf", "email", "logout"}
+
+	for _, paramName := range ep.Params {
+		lowerParam := strings.ToLower(paramName)
+		isBlacklisted := false
+
+		// Kiểm tra xem tên tham số có chứa từ khóa cấm kỵ không
+		for _, b := range blacklistParams {
+			if strings.Contains(lowerParam, b) {
+				isBlacklisted = true
+				break
+			}
+		}
+
+		if isBlacklisted {
+			// logger.Log.Debug("Bỏ qua tham số nhạy cảm để bảo vệ hệ thống", zap.String("param", paramName))
+			continue // không truyền vào tham số
+		}
+
+		if _, exists := fuzzTargets[paramName]; !exists {
+			if lowerParam == "submit" {
+				fuzzTargets.Set(paramName, "Submit")
+			} else {
+				fuzzTargets.Set(paramName, "1")
+			}
+		}
+	}
+
+	if len(fuzzTargets) == 0 && rule.FuzzParams != nil {
+		for k, v := range rule.FuzzParams {
+			fuzzTargets.Set(k, v)
+		}
+	}
+
+	// client := &http.Client{
+	// 	// Nâng Timeout lên 15s để đủ thời gian bắt Time-based SQLi
+	// 	Timeout: 15 * time.Second,
+	// 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	// 		return http.ErrUseLastResponse
+	// 	},
+	// 	// Không Transport ở đây nữa, Golang sẽ tự lấy Global Transport đã cấu hình ở main.go
+	// }
+	client := httpclient.GlobalClient
+	var wg sync.WaitGroup
+	// SEMAPHORE: Giới hạn tối đa 10 luồng bắn payload cùng lúc cho Endpoint này
+	concurrencyLimit := 2
+	sem := make(chan struct{}, concurrencyLimit)
+
+	// 2. TIẾN HÀNH FUZZING TỪNG THAM SỐ BẰNG ĐA LUỒNG
+	for paramName, paramValues := range fuzzTargets {
+		if len(paramValues) == 0 {
+			continue
+		}
+		originalValue := paramValues[0]
+
+		for _, payload := range rule.Payloads {
+			wg.Add(1)
+
+			// Đẩy vào Goroutine (Bắn song song)
+			go func(pName, origVal, pLoad string) {
+				defer wg.Done()
+				sem <- struct{}{}        // Chiếm 1 slot luồng (Nếu đầy 10 thì đứng chờ)
+				defer func() { <-sem }() // Quét xong thì nhả slot ra cho luồng khác chạy
+
+				currentFuzz := url.Values{}
+				for k, v := range fuzzTargets {
+					currentFuzz[k] = v
+				}
+
+				// Tiêm Payload
+				currentFuzz.Set(pName, origVal+pLoad)
+
+				// ENTERPRISE: NẠP ĐẠN TRONG VÒNG LẶP RETRY
+				var resp *http.Response
+				var doErr error
+				var duration time.Duration // KHAI BÁO BIẾN DURATION Ở ĐÂY ĐỂ TRÁNH LỖI UNDEFINED
+				maxRetries := 3
+
+				for attempt := 1; attempt <= maxRetries; attempt++ {
+					if limiter != nil {
+						_ = limiter.Wait(ctx)
+					}
+
+					var req *http.Request
+					var reqErr error
+
+					if strings.ToUpper(ep.Method) == "POST" || strings.ToUpper(ep.Method) == "PUT" || strings.ToUpper(ep.Method) == "PATCH" {
+						if ep.PayloadFormat == domain.FormatJSON {
+							// 1.1: Bắn đạn JSON (Dành cho API RESTful)
+							jsonBodyMap := make(map[string]string)
+							for k, v := range currentFuzz {
+								if len(v) > 0 {
+									jsonBodyMap[k] = v[0]
+								}
+							}
+							jsonBytes, _ := json.Marshal(jsonBodyMap)
+							req, reqErr = http.NewRequestWithContext(ctx, ep.Method, ep.URL, bytes.NewReader(jsonBytes))
+							if reqErr == nil {
+								req.Header.Set("Content-Type", "application/json")
+							}
+
+						} else {
+							// 1.2: Bắn đạn Form (Dành cho Web truyền thống)
+							var parts []string
+							for k, v := range currentFuzz {
+								for _, val := range v {
+									parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeSQLi(val))
+								}
+							}
+							rawBody := strings.Join(parts, "&")
+							req, reqErr = http.NewRequestWithContext(ctx, ep.Method, ep.URL, strings.NewReader(rawBody))
+							if reqErr == nil {
+								req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+							}
+						}
+					} else {
+						// CHẾ ĐỘ 2: Bắn Payload qua Query String (GET/DELETE)
+						var parts []string
+						for k, v := range currentFuzz {
+							for _, val := range v {
+								parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeSQLi(val))
+							}
+						}
+						uCopy := *u
+						uCopy.RawQuery = strings.Join(parts, "&")
+						req, reqErr = http.NewRequestWithContext(ctx, ep.Method, uCopy.String(), nil)
+					}
+
+					if reqErr != nil {
+						return
+					}
+
+					// BỔ SUNG CÁC HEADER CHỐNG CHẶN
+					req.Header.Set("User-Agent", util.GetRandomUserAgent())
+					req.Header.Set("Referer", ep.URL)
+					req.Header.Set("Origin", u.Scheme+"://"+u.Host)
+					req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+
+					for k, v := range cookies {
+						req.AddCookie(&http.Cookie{Name: k, Value: v})
+					}
+
+					start := time.Now()
+					resp, doErr = client.Do(req)
+					duration = time.Since(start) // Ghi nhận duration ở đây
+
+					if doErr == nil {
+						break // Trúng đích thì thoát vòng lặp Retry
+					}
+
+					if attempt == maxRetries {
+						return // Xịt 3 lần thì bỏ cuộc
+					}
+					time.Sleep(2 * time.Second) // Server lag thì đợi 2 giây
+				}
+
+				bodyBytes, ioErr := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if ioErr != nil {
+					return
+				}
+
+				bodyString := string(bodyBytes)
+				isVulnerable := false
+				evidenceStr := ""
+
+				// LOGIC 1: Phát hiện Time-based SQLi (Độ trễ phản hồi > 1.5 giây - đã giảm từ 4.5s)
+				if duration > 1500*time.Millisecond && (strings.Contains(strings.ToUpper(pLoad), "SLEEP") || strings.Contains(strings.ToUpper(pLoad), "WAITFOR") || strings.Contains(strings.ToUpper(pLoad), "DELAY")) {
+					isVulnerable = true
+					evidenceStr = "Method: " + strings.ToUpper(ep.Method) + " | Time-based SQLi phát hiện (Độ trễ: " + duration.String() + ")"
+				}
+
+				// LOGIC 2: Phát hiện Error-based SQLi (Dựa trên Signature)
+				if !isVulnerable {
+					for _, signature := range rule.Signatures {
+						if strings.Contains(bodyString, signature) {
+							isVulnerable = true
+							evidenceStr = "Method: " + strings.ToUpper(ep.Method) + " | Dấu hiệu: " + signature
+							break
+						}
+					}
+				}
+
+				if strings.Contains(ep.URL, "sqli") {
+					snippet := bodyString
+					if len(bodyString) > 200 {
+						snippet = bodyString[:200]
+					}
+					logger.Log.Debug("SQLi Fuzzer: Response từ DVWA", zap.String("payload", pLoad), zap.String("snippet", snippet))
+				}
+
+				// Nếu có lỗi, ghi vào mảng (Sử dụng Mutex để chống xung đột bộ nhớ)
+				if isVulnerable {
+					mu.Lock()
+					vulns = append(vulns, domain.Vulnerability{
+						ID:        uuid.New(),
+						ScanID:    scanID,
+						Type:      rule.Type,
+						CWE:       rule.CWE,
+						Severity:  rule.Severity,
+						URL:       ep.URL,
+						Parameter: pName,
+						Payload:   pLoad,
+						Evidence:  evidenceStr,
+						CreatedAt: time.Now(),
+					})
+					mu.Unlock()
+				}
+			}(paramName, originalValue, payload)
+		}
+	}
+
+	wg.Wait() // Đứng chờ tất cả các luồng đạn bắn xong thì mới trả kết quả về cho Engine
+	return vulns
+}
+===== ./pkg/scanner/xss.go =====
+package scanner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/util"
+	"github.com/google/uuid"
+	"golang.org/x/time/rate"
+)
+
+// customPayloadEncode mã hóa chuẩn HTTP nhưng giữ nguyên vũ khí SQLi/XSS
+func customPayloadEncodeXSS(payload string) string {
+	safe := url.QueryEscape(payload)
+	safe = strings.ReplaceAll(safe, "%27", "'")  // Nháy đơn
+	safe = strings.ReplaceAll(safe, "%22", "\"") // Nháy kép
+	safe = strings.ReplaceAll(safe, "%3C", "<")  // Mở thẻ HTML
+	safe = strings.ReplaceAll(safe, "%3E", ">")  // Đóng thẻ HTML
+	safe = strings.ReplaceAll(safe, "%3B", ";")  // Dấu chấm phẩy
+	safe = strings.ReplaceAll(safe, "%2D", "-")  // Dấu trừ
+	return safe
+}
+
+func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, limiter *rate.Limiter) []domain.Vulnerability {
+	var vulns []domain.Vulnerability
+	var mu sync.Mutex // Bắt buộc phải có để chống Data Race khi nhiều luồng cùng ghi lỗi
+
+	u, err := url.Parse(ep.URL)
+	if err != nil {
+		return vulns
+	}
+
+	fuzzTargets := url.Values{}
+
+	for k, v := range u.Query() {
+		fuzzTargets[k] = v
+	}
+	// BẢN VÁ ENTERPRISE: Heuristic Parameter Filtering (Chống tự hủy)
+	// Danh sách các từ khóa "cấm kỵ" không bao giờ được phép Fuzzing để bảo vệ trạng thái hệ thống
+	blacklistParams := []string{"password", "pass", "pwd", "token", "csrf", "email", "logout"}
+
+	for _, paramName := range ep.Params {
+		lowerParam := strings.ToLower(paramName)
+		isBlacklisted := false
+
+		// Kiểm tra xem tên tham số có chứa từ khóa cấm kỵ không
+		for _, b := range blacklistParams {
+			if strings.Contains(lowerParam, b) {
+				isBlacklisted = true
+				break
+			}
+		}
+
+		if isBlacklisted {
+			// logger.Log.Debug("Bỏ qua tham số nhạy cảm để bảo vệ hệ thống", zap.String("param", paramName))
+			continue 
+		}
+
+		if _, exists := fuzzTargets[paramName]; !exists {
+			if lowerParam == "submit" {
+				fuzzTargets.Set(paramName, "Submit")
+			} else {
+				fuzzTargets.Set(paramName, "1")
+			}
+		}
+	}
+	if len(fuzzTargets) == 0 && rule.FuzzParams != nil {
+		for k, v := range rule.FuzzParams {
+			fuzzTargets.Set(k, v)
+		}
+	}
+
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	var wg sync.WaitGroup
+	// SEMAPHORE: Kìm hãm tốc độ, chỉ cho phép nã tối đa 10 payload XSS cùng lúc
+	concurrencyLimit := 2
+	sem := make(chan struct{}, concurrencyLimit)
+
+	for paramName, paramValues := range fuzzTargets {
+		if len(paramValues) == 0 {
+			continue
+		}
+		originalValue := paramValues[0]
+
+		for _, payload := range rule.Payloads {
+			wg.Add(1)
+
+			// Khởi tạo Goroutine nã đạn song song
+			go func(pName, origVal, pLoad string) {
+				defer wg.Done()
+				sem <- struct{}{}        // Chiếm slot
+				defer func() { <-sem }() // Quét xong thì nhả slot
+
+				currentFuzz := url.Values{}
+				for k, v := range fuzzTargets {
+					currentFuzz[k] = v
+				}
+
+				currentFuzz.Set(pName, origVal+pLoad)
+
+				var req *http.Request
+				var reqErr error
+
+				// CHẾ ĐỘ 1: Bắn Payload qua Body (POST/PUT/PATCH)
+				if strings.ToUpper(ep.Method) == "POST" || strings.ToUpper(ep.Method) == "PUT" || strings.ToUpper(ep.Method) == "PATCH" {
+
+					if ep.PayloadFormat == domain.FormatJSON {
+						// 1.1: Bắn đạn JSON (Dành cho API RESTful)
+						jsonBodyMap := make(map[string]string)
+						for k, v := range currentFuzz {
+							if len(v) > 0 {
+								jsonBodyMap[k] = v[0]
+							}
+						}
+
+						jsonBytes, _ := json.Marshal(jsonBodyMap)
+						req, reqErr = http.NewRequestWithContext(ctx, ep.Method, ep.URL, bytes.NewReader(jsonBytes))
+						if reqErr == nil {
+							req.Header.Set("Content-Type", "application/json")
+						}
+
+					} else {
+						// 1.2: Bắn đạn Form (Dành cho Web truyền thống)
+						var parts []string
+						for k, v := range currentFuzz {
+							for _, val := range v {
+								parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeXSS(val))
+							}
+						}
+						rawBody := strings.Join(parts, "&")
+						req, reqErr = http.NewRequestWithContext(ctx, ep.Method, ep.URL, strings.NewReader(rawBody))
+						if reqErr == nil {
+							req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+						}
+					}
+
+				} else {
+					// CHẾ ĐỘ 2: Bắn Payload qua Query String (GET/DELETE)
+					var parts []string
+					for k, v := range currentFuzz {
+						for _, val := range v {
+							parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeXSS(val))
+						}
+					}
+					uCopy := *u
+					uCopy.RawQuery = strings.Join(parts, "&")
+					req, reqErr = http.NewRequestWithContext(ctx, ep.Method, uCopy.String(), nil)
+				}
+
+				if reqErr != nil {
+					return
+				}
+
+				req.Header.Set("User-Agent", util.GetRandomUserAgent())
+				req.Header.Set("Referer", ep.URL)
+				req.Header.Set("Origin", u.Scheme+"://"+u.Host)
+				req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+
+				for k, v := range cookies {
+					req.AddCookie(&http.Cookie{Name: k, Value: v})
+				}
+
+				// ENTERPRISE: NẠP ĐẠN TRONG VÒNG LẶP RETRY 
+				var resp *http.Response
+				var doErr error
+				maxRetries := 3
+
+				for attempt := 1; attempt <= maxRetries; attempt++ {
+					if limiter != nil {
+						_ = limiter.Wait(ctx)
+					}
+
+					var req *http.Request
+					var reqErr error
+
+					// 1. TẠO REQUEST MỚI Ở MỖI LẦN RETRY (Tránh lỗi Body rỗng của Golang)
+					if strings.ToUpper(ep.Method) == "POST" || strings.ToUpper(ep.Method) == "PUT" || strings.ToUpper(ep.Method) == "PATCH" {
+						if ep.PayloadFormat == domain.FormatJSON {
+							jsonBodyMap := make(map[string]string)
+							for k, v := range currentFuzz {
+								if len(v) > 0 {
+									jsonBodyMap[k] = v[0]
+								}
+							}
+							jsonBytes, _ := json.Marshal(jsonBodyMap)
+							req, reqErr = http.NewRequestWithContext(ctx, ep.Method, ep.URL, bytes.NewReader(jsonBytes))
+							if reqErr == nil {
+								req.Header.Set("Content-Type", "application/json")
+							}
+						} else {
+							var parts []string
+							for k, v := range currentFuzz {
+								for _, val := range v {
+									// CHÚ Ý: Ở file sqli.go thì dùng customPayloadEncodeSQLi(val)
+									parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeXSS(val))
+								}
+							}
+							rawBody := strings.Join(parts, "&")
+							req, reqErr = http.NewRequestWithContext(ctx, ep.Method, ep.URL, strings.NewReader(rawBody))
+							if reqErr == nil {
+								req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+							}
+						}
+					} else {
+						var parts []string
+						for k, v := range currentFuzz {
+							for _, val := range v {
+								// CHÚ Ý: Ở file sqli.go thì dùng customPayloadEncodeSQLi(val)
+								parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeXSS(val))
+							}
+						}
+						uCopy := *u
+						uCopy.RawQuery = strings.Join(parts, "&")
+						req, reqErr = http.NewRequestWithContext(ctx, ep.Method, uCopy.String(), nil)
+					}
+
+					if reqErr != nil {
+						return // Lỗi tạo Request thì thoát luồng này
+					}
+
+					// 2. GẮN HEADER & COOKIES
+					req.Header.Set("User-Agent", util.GetRandomUserAgent())
+					req.Header.Set("Referer", ep.URL)
+					req.Header.Set("Origin", u.Scheme+"://"+u.Host)
+					req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+					for k, v := range cookies {
+						req.AddCookie(&http.Cookie{Name: k, Value: v})
+					}
+
+					// 3. BẮN PAYLOAD
+					// (Lưu ý: File sqli.go cần có thêm biến start := time.Now() và duration = time.Since(start) ở đây)
+					resp, doErr = client.Do(req)
+
+					if doErr == nil {
+						break // Server phản hồi thành công -> Thoát vòng lặp Retry
+					}
+
+					if attempt == maxRetries {
+						return // Hết 3 lần cứu viện vẫn xịt -> Bỏ cuộc
+					}
+					time.Sleep(2 * time.Second) // Server lag, đợi 2 giây rồi bắn lại
+				}
+
+				// 4. Đọc kết quả lại
+				bodyBytes, ioErr := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if ioErr != nil {
+					return
+				}
+
+				bodyStr := string(bodyBytes)
+
+				mu.Lock() // Khóa Mutex an toàn
+				// 1. Phản xạ nguyên thủy (Trình duyệt sẽ thực thi mã độc -> XSS Thật)
+				if strings.Contains(bodyStr, pLoad) {
+					vulns = append(vulns, domain.Vulnerability{
+						ID:        uuid.New(),
+						ScanID:    scanID,
+						Type:      rule.Type,
+						CWE:       rule.CWE,
+						Severity:  rule.Severity,
+						URL:       ep.URL,
+						Parameter: pName,
+						Payload:   pLoad,
+						Evidence:  "Method: " + strings.ToUpper(ep.Method) + " | Phản xạ HTML nguyên bản (Thực thi mã độc thành công)",
+						CreatedAt: time.Now(),
+					})
+				} else {
+					// 2. Phản xạ đã bị mã hóa (Trình duyệt chỉ in ra chữ, không thực thi -> False Positive)
+					unescapedBody := html.UnescapeString(bodyStr)
+					if strings.Contains(unescapedBody, pLoad) {
+						vulns = append(vulns, domain.Vulnerability{
+							ID:        uuid.New(),
+							ScanID:    scanID,
+							Type:      "xss-reflected-sanitized",
+							CWE:       "CWE-79",
+							Severity:  "Info",
+							URL:       ep.URL,
+							Parameter: pName,
+							Payload:   pLoad,
+							Evidence:  "Method: " + strings.ToUpper(ep.Method) + " | Dữ liệu có phản xạ nhưng Server đã encode HTML Entities an toàn.",
+							CreatedAt: time.Now(),
+						})
+					}
+				}
+				mu.Unlock() // Mở khóa Mutex sau khi xong việc
+			}(paramName, originalValue, payload)
+		}
+	}
+
+	wg.Wait() // Chờ dàn Goroutine bắn xong thì gom kết quả
+	return vulns
+}
+===== ./pkg/swagger/parser.go =====
+package swagger
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	myredis "github.com/dongockien/web-security-scanner/pkg/redis"
+	"github.com/getkin/kin-openapi/openapi3"
+	"go.uber.org/zap"
+)
+
+var pathParamRegex = regexp.MustCompile(`\{([^}]+)\}`)
+
+// ParseOpenAPI: Đã nhận thêm context (chống treo) và scanID (để lọc trùng Redis)
+func ParseOpenAPI(ctx context.Context, swaggerURL string, scanID string) ([]domain.Endpoint, error) {
+	loader := openapi3.NewLoader()
+	loader.IsExternalRefsAllowed = true
+	logger.Log.Info("Swagger Parser đang phân tích bản thiết kế", zap.String("url", swaggerURL))
+
+	parsedURL, err := url.Parse(swaggerURL)
+	if err != nil {
+		logger.Log.Error("URL Swagger không hợp lệ", zap.Error(err))
+		return nil, err
+	}
+
+	// TẠO TIMEOUT BẰNG GOROUTINE & CHANNEL (Thay vì dựa vào thư viện)
+	timeoutCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	type loadResult struct {
+		doc *openapi3.T
+		err error
+	}
+	resultCh := make(chan loadResult, 1)
+
+	go func() {
+		// Gọi hàm mặc định của thư viện bên trong một tiểu trình
+		d, e := loader.LoadFromURI(parsedURL)
+		resultCh <- loadResult{doc: d, err: e}
+	}()
+
+	var doc *openapi3.T
+	select {
+	case <-timeoutCtx.Done():
+		logger.Log.Error("Lỗi tải Swagger JSON: Vượt quá thời gian chờ (Timeout 30s)")
+		return nil, fmt.Errorf("timeout khi tải Swagger file")
+	case res := <-resultCh:
+		if res.err != nil {
+			logger.Log.Error("Lỗi tải hoặc parse Swagger JSON", zap.Error(res.err))
+			return nil, res.err
+		}
+		doc = res.doc
+	}
+
+	if doc == nil {
+		return nil, fmt.Errorf("tài liệu Swagger trả về rỗng (nil)")
+	}
+
+	var endpoints []domain.Endpoint
+	baseURL := extractBaseURL(swaggerURL, doc)
+
+	for path, pathItem := range doc.Paths.Map() {
+		ops := map[string]*openapi3.Operation{
+			"GET":    pathItem.Get,
+			"POST":   pathItem.Post,
+			"PUT":    pathItem.Put,
+			"PATCH":  pathItem.Patch,
+			"DELETE": pathItem.Delete,
+		}
+		for method, op := range ops {
+			if op == nil {
+				continue
+			}
+
+			var params []string
+			var contentType string
+			payloadFormat := domain.FormatQuery
+			isMutating := false
+
+			if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+				isMutating = true
+				// BẢN VÁ ENTERPRISE: Nếu là API POST/PUT, mặc định nó là JSON (Trừ khi bị ghi đè)
+				payloadFormat = domain.FormatJSON
+				contentType = "application/json"
+			}
+			// 1. Trích xuất Path & Query Parameters (Hỗ trợ cả Swagger 2.0 'in: body')
+			for _, p := range op.Parameters {
+				if p.Value != nil {
+					params = append(params, p.Value.Name)
+
+					// Hỗ trợ Swagger 2.0 cũ: Tham số Body giấu trong Parameters
+					if p.Value.In == "body" && p.Value.Schema != nil && p.Value.Schema.Value != nil {
+						params = append(params, extractProperties(p.Value.Schema.Value, "")...)
+						payloadFormat = domain.FormatJSON
+						contentType = "application/json"
+					}
+				}
+			}
+
+			if op.RequestBody != nil && op.RequestBody.Value != nil {
+				for contentKey, mediaType := range op.RequestBody.Value.Content {
+					lowerKey := strings.ToLower(contentKey)
+					// Bắt trọn mọi loại định dạng gửi form
+					// if strings.Contains(contentKey, "json") ||
+					// 	strings.Contains(contentKey, "form") ||
+					// 	strings.Contains(contentKey, "x-www-form-urlencoded") ||
+					// 	strings.Contains(contentKey, "multipart") {
+					if strings.Contains(lowerKey, "json") {
+						contentType = "application/json"
+						payloadFormat = domain.FormatJSON
+					} else if strings.Contains(lowerKey, "x-www-form-urlencoded") {
+						contentType = "application/x-www-form-urlencoded"
+						payloadFormat = domain.FormatFormData
+					} else if strings.Contains(lowerKey, "multipart") {
+						contentType = "multipart/form-data"
+						payloadFormat = domain.FormatMultipart
+					}
+
+					if mediaType.Schema != nil && mediaType.Schema.Value != nil {
+						params = append(params, extractProperties(mediaType.Schema.Value, "")...)
+					}
+					if payloadFormat == domain.FormatJSON {
+						break
+					}
+				}
+			}
+
+			resolvedPath := pathParamRegex.ReplaceAllStringFunc(path, func(s string) string {
+				return "1"
+			})
+
+			fullURL := baseURL + resolvedPath
+
+			ep := domain.Endpoint{
+				URL:           fullURL,
+				Method:        method,
+				Params:        params,
+				ContentType:   contentType,
+				PayloadFormat: payloadFormat,
+				IsMutating:    isMutating,
+			}
+
+			// FIX 3.1: Cơ chế Deduplication bằng Redis (Giống hệt Crawler)
+			hash := ep.GenerateHash()
+			redisKey := fmt.Sprintf("scan:%s:endpoints", scanID)
+
+			// Chỉ thêm vào danh sách nếu cấu trúc này chưa từng xuất hiện trong Redis
+			added, err := myredis.Client.SAdd(context.Background(), redisKey, hash).Result()
+			if err == nil && added > 0 {
+				myredis.Client.Expire(context.Background(), redisKey, 24*time.Hour)
+				endpoints = append(endpoints, ep)
+				logger.Log.Debug("Bóc tách API thành công",
+					zap.String("endpoint", fullURL),
+					zap.String("method", method),
+					zap.String("format", payloadFormat),
+				)
+			} else {
+				logger.Log.Debug("Đã bỏ qua API trùng lặp cấu trúc", zap.String("endpoint", fullURL))
+			}
+		}
+	}
+	logger.Log.Info("Swagger Parser hoàn tất", zap.Int("total_api_endpoints", len(endpoints)))
+	return endpoints, nil
+}
+
+func extractProperties(schema *openapi3.Schema, prefix string) []string {
+	var names []string
+	for name, prop := range schema.Properties {
+		fullKey := name
+		if prefix != "" {
+			fullKey = prefix + "." + name
+		}
+		names = append(names, fullKey)
+
+		if prop.Value != nil && prop.Value.Type != nil && prop.Value.Type.Is("object") && len(prop.Value.Properties) > 0 {
+			names = append(names, extractProperties(prop.Value, fullKey)...)
+		}
+	}
+	return names
+}
+
+func extractBaseURL(swaggerURL string, doc *openapi3.T) string {
+	u, err := url.Parse(swaggerURL)
+	if err != nil {
+		return ""
+	}
+	baseScheme := u.Scheme
+	if baseScheme == "" {
+		baseScheme = "https"
+	}
+	baseHost := u.Host
+
+	if len(doc.Servers) > 0 {
+		srv := doc.Servers[0].URL
+		if strings.HasPrefix(srv, "//") {
+			return baseScheme + ":" + srv
+		}
+		if strings.HasPrefix(srv, "http") {
+			return srv
+		}
+		return baseScheme + "://" + strings.TrimRight(baseHost, "/") + "/" + strings.TrimLeft(srv, "/")
+	}
+	return baseScheme + "://" + baseHost
+}
+===== ./pkg/util/useragent.go =====
+package util
+
+import (
+	"bufio"
+	"math/rand"
+	"os"
+
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"go.uber.org/zap"
+)
+
+var userAgents []string
+
+func LoadUserAgents(filepath string) error {
+	file, err := os.Open(filepath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		ua := scanner.Text()
+		if ua != "" {
+			userAgents = append(userAgents, ua)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+
+	logger.Log.Info("Đã nạp danh sách User-Agents vào bộ nhớ", zap.Int("count", len(userAgents)))
+	return nil
+}
+
+func GetRandomUserAgent() string {
+	if len(userAgents) == 0 {
+		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/122.0.0.0 Safari/537.36"
+	}
+	return userAgents[rand.Intn(len(userAgents))]
+}
+===== ./pkg/websocket/hub.go =====
+package websocket
+
+import (
+	"net/http"
+	"sync"
+
+	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
+	"go.uber.org/zap"
+)
+
+var upgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool {
+		return true // Bỏ qua CORS
+	},
+}
+
+type Hub struct {
+	clients    map[*websocket.Conn]bool
+	broadcast  chan []byte
+	register   chan *websocket.Conn
+	unregister chan *websocket.Conn
+	mu         sync.Mutex
+}
+
+// KHÔI PHỤC ĐOẠN BỊ THIẾU: Khởi tạo biến GlobalHub
+var GlobalHub = &Hub{
+	broadcast:  make(chan []byte),
+	register:   make(chan *websocket.Conn),
+	unregister: make(chan *websocket.Conn),
+	clients:    make(map[*websocket.Conn]bool),
+}
+
+func (h *Hub) Run() {
+	for {
+		select {
+		case client := <-h.register:
+			h.mu.Lock()
+			h.clients[client] = true
+			h.mu.Unlock() // FIX: Mở khóa đúng cách thay vì Lock 2 lần
+			logger.Log.Info("WebSocket: Client mới đã kết nối")
+		case client := <-h.unregister:
+			h.mu.Lock()
+			if _, ok := h.clients[client]; ok {
+				delete(h.clients, client)
+				client.Close()
+				logger.Log.Info("WebSocket: Client đã ngắt kết nối")
+			}
+			h.mu.Unlock()
+		case message := <-h.broadcast:
+			h.mu.Lock()
+			for client := range h.clients {
+				err := client.WriteMessage(websocket.TextMessage, message)
+				if err != nil {
+					client.Close()
+					delete(h.clients, client)
+				}
+			}
+			h.mu.Unlock()
+		}
+	}
+}
+
+func ServeWS(c *gin.Context) {
+	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		logger.Log.Error("WebSocket: Lỗi Upgrade kết nối", zap.Error(err))
+		return
+	}
+
+	GlobalHub.register <- conn
+}
+
+func (h *Hub) Broadcast(message []byte) {
+	h.broadcast <- message
+}
+===== ./rules/headers.json =====
+{
+  "name": "Missing Security Headers",
+  "type": "missing-header",
+  "severity": "low",
+  "checks": {
+    "Strict-Transport-Security": {
+      "cwe": "CWE-319",
+      "evidence": "Missing HSTS Header (Nguy cơ bị tấn công Man-in-the-Middle)"
+    },
+    "X-Frame-Options": {
+      "cwe": "CWE-1021",
+      "evidence": "Missing X-Frame-Options (Nguy cơ bị tấn công Clickjacking)"
+    },
+    "X-Content-Type-Options": {
+      "cwe": "CWE-693",
+      "evidence": "Missing X-Content-Type-Options (Nguy cơ bị MIME Sniffing)"
+    },
+    "Content-Security-Policy": {
+      "cwe": "CWE-352",
+      "evidence": "Missing CSP Header (Không có lớp phòng thủ chuyên sâu chống lại XSS)"
+    },
+    "Referrer-Policy": {
+      "cwe": "CWE-200",
+      "evidence": "Missing Referrer-Policy (Nguy cơ rò rỉ thông tin đường dẫn nhạy cảm sang domain khác)"
+    }
+  }
+}===== ./rules/sqli.json =====
+{
+  "name": "SQL Injection",
+  "type": "sql-injection",
+  "cwe": "CWE-89",
+  "severity": "high",
+  "fuzz_params": {
+    "id": "1",
+    "Submit": "Submit",
+    "search": "test"
+  },
+  "payloads": [
+    "'",
+    "''",
+    "`",
+    "\"",
+    "';",
+    "' OR '1'='1",
+    "1' ORDER BY 1--+",
+    "' OR 1=1#",
+    "1' AND (SELECT * FROM (SELECT(SLEEP(2)))a)--",
+    "1 WAITFOR DELAY '0:0:2'--",
+    "' UNION SELECT NULL--", 
+    "' UNION SELECT NULL, NULL--"
+  ],
+  "signatures": [
+    "SQL syntax",
+    "You have an error in your SQL syntax",
+    "mysql_fetch_array",
+    "ORA-01756",
+    "PostgreSQL query failed",
+    "SQLite/JDBCDriver",
+    "Unclosed quotation mark after the character string",
+    "Warning: mysql_fetch_assoc()",
+    "Warning: pg_exec()",
+    "Microsoft OLE DB Provider for SQL Server",
+    "WAITFOR DELAY"
+  ]
+}===== ./rules/xss.json =====
+{
+  "name": "Cross-Site Scripting (Reflected)",
+  "type": "xss-reflected",
+  "cwe": "CWE-79",
+  "severity": "high",
+  "fuzz_params": {
+    "name": "guest",
+    "q": "test",
+    "keyword": "search"
+  },
+  "payloads": [
+    "<script>alert('XSS')</script>",
+    "\"><script>alert(1)</script>",
+    "\"><svg/onload=alert(1)>",
+    "<img src=x onerror=alert(1)>",
+    "<body onload=alert(1)>",
+    "javascript:alert(1)",
+    "'-prompt(1)-'"
+  ]
+}

@@ -3,26 +3,38 @@ package crawler
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dongockien/web-security-scanner/internal/core/domain"
 	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/metrics"
 	myredis "github.com/dongockien/web-security-scanner/pkg/redis"
 	"github.com/gocolly/colly"
 	"github.com/gocolly/colly/extensions"
 	"go.uber.org/zap"
 )
 
+func normalizeURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL // Nếu lỗi parse, trả về nguyên gốc để hệ thống tự xử lý sau
+	}
+	u.Fragment = "" // Tước bỏ hoàn toàn dấu neo (#)
+	return u.String()
+}
+
 // RunCrawler cào toàn bộ URL và bóc tách các tham số (Endpoint) có khả năng bị tấn công
-func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[string]string, excludePaths []string) ([]domain.Endpoint, error) { // Thay đổi kiểu trả về
+func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[string]string, excludePaths []string, ignoreRobots bool) ([]domain.Endpoint, error) {
 	var endpoints []domain.Endpoint
 	var mu sync.Mutex
 
+	var urlCount int32
+	const maxURLs = 500
 	parsedURL, err := url.Parse(targetURL)
 	if err != nil {
 		return nil, err
@@ -36,6 +48,10 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 		colly.Async(true),
 		colly.AllowedDomains(hostWithPort, hostWithoutPort),
 	)
+
+	// Áp dụng công tắc VIP (Xóa bỏ dòng gán = false vô lý)
+	c.IgnoreRobotsTxt = ignoreRobots
+
 	extensions.RandomUserAgent(c)
 
 	c.SetRequestTimeout(60 * time.Second)
@@ -57,17 +73,6 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 		c.DisallowedURLFilters = regexps
 	}
 
-	if len(cookies) > 0 {
-		var httpCookies []*http.Cookie
-		for k, v := range cookies {
-			httpCookies = append(httpCookies, &http.Cookie{
-				Name:  k,
-				Value: v,
-			})
-		}
-		_ = c.SetCookies(targetURL, httpCookies)
-	}
-
 	c.OnError(func(r *colly.Response, err error) {
 		logger.Log.Warn("Crawler gặp trở ngại", zap.String("url", r.Request.URL.String()), zap.Error(err))
 	})
@@ -76,21 +81,37 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 		logger.Log.Info("Crawler tải trang", zap.String("url", r.Request.URL.String()), zap.Int("status", r.StatusCode))
 	})
 
-	// BỘ LỌC REDIS 1: Ngăn Colly tải lại cùng một URL nhiều lần để tiết kiệm băng thông
+	// BỘ LỌC 1: Ngăn Colly tải lại cùng một URL và chặn vòng lặp vô tận
 	c.OnRequest(func(r *colly.Request) {
+		currentCount := atomic.AddInt32(&urlCount, 1)
+		if currentCount > maxURLs {
+			logger.Log.Warn("Crawler đã đạt giới hạn an toàn, tự động ngắt để chuyển sang Quét", zap.String("url", r.URL.String()))
+			r.Abort()
+			return
+		}
+		if len(cookies) > 0 {
+			cookieStr := ""
+			for k, v := range cookies {
+				cookieStr += k + "=" + v + "; "
+			}
+			cookieStr = strings.TrimSuffix(cookieStr, "; ")
+			r.Headers.Set("Cookie", cookieStr)
+		}
 		ctx := context.Background()
 		link := r.URL.String()
 		redisKey := fmt.Sprintf("scan:%s:visited_urls", scanID)
+
 		added, err := myredis.Client.SAdd(ctx, redisKey, link).Result()
 		if err == nil && added > 0 {
 			myredis.Client.Expire(ctx, redisKey, 24*time.Hour)
 		} else {
-			r.Abort()
+			r.Abort() // Đã cào rồi thì bỏ qua
 		}
 	})
 
 	// Hàm Helper: Lưu Endpoint và dùng Redis để lọc các Endpoint trùng lặp cấu trúc
 	addEndpoint := func(ep domain.Endpoint) {
+		ep.URL = normalizeURL(ep.URL)
 		ctx := context.Background()
 		hash := ep.GenerateHash() // Băm cấu trúc URL + Method + Params
 		redisKey := fmt.Sprintf("scan:%s:endpoints", scanID)
@@ -102,8 +123,23 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 			endpoints = append(endpoints, ep)
 			mu.Unlock()
 			myredis.Client.Expire(ctx, redisKey, 24*time.Hour)
-			logger.Log.Debug("Phát hiện bề mặt tấn công mới", zap.String("url", ep.URL), zap.String("method", ep.Method))
+			logger.Log.Debug("Phát hiện bề mặt tấn công mới", zap.String("url", ep.URL), zap.String("method", ep.Method), zap.Int("params_count", len(ep.Params)))
 		}
+	}
+
+	if parsedURL.RawQuery != "" {
+		var seedParams []string
+		for key := range parsedURL.Query() {
+			seedParams = append(seedParams, key)
+		}
+		addEndpoint(domain.Endpoint{
+			URL:           targetURL,
+			Method:        "GET",
+			Params:        seedParams,
+			ContentType:   "",
+			PayloadFormat: domain.FormatQuery,
+			IsMutating:    false,
+		})
 	}
 
 	// LOGIC MỚI 1: Bóc tách thẻ Form để lấy tham số POST/GET
@@ -114,7 +150,13 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 			method = "GET"
 		}
 
-		absoluteURL := e.Request.AbsoluteURL(action)
+		var absoluteURL string
+		if action == "" || strings.HasPrefix(action, "#") {
+			absoluteURL = e.Request.URL.String()
+		} else {
+			absoluteURL = e.Request.AbsoluteURL(action)
+		}
+
 		if absoluteURL == "" {
 			return
 		}
@@ -122,46 +164,70 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 		var params []string
 		e.ForEach("input, textarea, select", func(_ int, el *colly.HTMLElement) {
 			name := el.Attr("name")
-			if name != "" { // Đã bỏ logic lọc submit
+			if name != "" {
 				params = append(params, name)
 			}
 		})
 
+		payloadFormat := domain.FormatFormData
+		contentType := "application/x-www-form-urlencoded"
+
+		// Nếu Form là GET, dữ liệu phải được truyền qua URL (Query) chứ không phải Body
+		if method == "GET" {
+			payloadFormat = domain.FormatQuery
+			contentType = ""
+		}
+
 		addEndpoint(domain.Endpoint{
-			URL:    absoluteURL,
-			Method: method,
-			Params: params,
+			URL:           absoluteURL,
+			Method:        method,
+			Params:        params,
+			ContentType:   contentType,
+			PayloadFormat: payloadFormat,
+			IsMutating:    method != "GET",
 		})
 	})
 
-	// LOGIC MỚI 2: Phân tích link a[href] để lấy tham số Query String và đi tiếp
+	// LOGIC 2: Phân tích link a[href] để lấy tham số Query String và đi tiếp
 	c.OnHTML("a[href]", func(e *colly.HTMLElement) {
 		link := e.Request.AbsoluteURL(e.Attr("href"))
 		if link != "" {
 			e.Request.Visit(link)
 
 			u, err := url.Parse(link)
-			if err == nil && u.RawQuery != "" {
+			// BẢN VÁ ENTERPRISE (IN-SCOPE CHECK):
+			// Chỉ thêm Endpoint nếu link đó thuộc về tên miền mục tiêu (Domain của targetURL)
+			if err == nil && u.RawQuery != "" && (u.Hostname() == hostWithoutPort || u.Host == hostWithPort) {
 				var params []string
 				for key := range u.Query() {
 					params = append(params, key)
 				}
 				addEndpoint(domain.Endpoint{
-					URL:    link,
-					Method: "GET",
-					Params: params,
+					URL:           link,
+					Method:        "GET",
+					Params:        params,
+					ContentType:   "",
+					PayloadFormat: domain.FormatQuery,
+					IsMutating:    false,
 				})
 			}
 		}
 	})
-
 	logger.Log.Info("Crawler bắt đầu xâm nhập", zap.String("target", targetURL))
+
+	// FIX 2: Phát lệnh Visit ở cuối cùng và in log đúng chuẩn của Reviewer
 	err = c.Visit(targetURL)
 	if err != nil {
-		logger.Log.Error("Crawler không thể truy cập trang gốc", zap.Error(err))
+		if strings.Contains(err.Error(), "blocked by robots.txt") {
+			logger.Log.Warn("Crawler bị chặn bởi robots.txt của máy chủ!", zap.String("target", targetURL))
+			logger.Log.Info("Mẹo: Hãy set 'ignore_robots': true trong Config nếu bạn đang kiểm thử nội bộ có sự cho phép.")
+		} else {
+			logger.Log.Error("Crawler không thể truy cập trang gốc", zap.Error(err))
+		}
 		return nil, err
 	}
 
 	c.Wait()
+	metrics.UrlsCrawledTotal.Add(float64(len(endpoints)))
 	return endpoints, nil
 }

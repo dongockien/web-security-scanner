@@ -31,6 +31,7 @@ services:
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
     container_name: scanner_zookeeper
+    restart: always
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
@@ -42,6 +43,7 @@ services:
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     container_name: scanner_kafka
+    restart: always
     depends_on:
       - zookeeper
     ports:
@@ -69,9 +71,44 @@ services:
     networks:
       - scanner_network
 
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: scanner_prometheus
+    volumes:
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9091:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - scanner_network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: scanner_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    depends_on:
+      - prometheus
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - scanner_network
+  dvwa:
+    image: vulnerables/web-dvwa
+    container_name: dvwa_target
+    restart: always
+    ports:
+      - "9090:80"
+    networks:
+      - scanner_network
 volumes:
   postgres_data:
   redis_data:
+  grafana_data:
 
 networks:
   scanner_network:

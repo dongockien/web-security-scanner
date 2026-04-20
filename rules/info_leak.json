@@ -1,0 +1,21 @@
+{
+  "name": "Information Disclosure",
+  "type": "info-leak",
+  "cwe": "CWE-200",
+  "severity": "info",
+  "fuzz_params": {
+    "page": "index"
+  },
+  "payloads": [
+    "'",
+    "../",
+    "../../../../etc/passwd"
+  ],
+  "signatures": [
+    "Index of /",
+    "phpinfo()",
+    "Server: Apache",
+    "X-Powered-By: PHP",
+    "root:x:0:0"
+  ]
+}

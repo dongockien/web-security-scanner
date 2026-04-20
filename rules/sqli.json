@@ -15,14 +15,21 @@
     "\"",
     "';",
     "' OR '1'='1",
-    "1' ORDER BY 1--+"
+    "1' ORDER BY 1--+",
+    "' OR 1=1#",
+    "' UNION SELECT NULL--", 
+    "' UNION SELECT NULL, NULL--"
   ],
   "signatures": [
     "SQL syntax",
+    "You have an error in your SQL syntax",
     "mysql_fetch_array",
     "ORA-01756",
     "PostgreSQL query failed",
     "SQLite/JDBCDriver",
-    "Unclosed quotation mark after the character string"
+    "Unclosed quotation mark after the character string",
+    "Warning: mysql_fetch_assoc()",
+    "Warning: pg_exec()",
+    "Microsoft OLE DB Provider for SQL Server"
   ]
 }

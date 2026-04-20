@@ -35,6 +35,7 @@ func JWTAuth(secret string) gin.HandlerFunc {
 		}
 
 		// 4. Nếu thẻ xịn, lưu tên khách vào bộ nhớ tạm (Context) để lỡ bên trong API cần dùng thì lấy ra
+		c.Set("user_id", claims.UserID)
 		c.Set("username", claims.Username)
 		c.Set("role", claims.Role)
 

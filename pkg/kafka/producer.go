@@ -24,7 +24,7 @@ func NewProducer(brokers []string) (Producer, error) {
 
 	producer, err := sarama.NewSyncProducer(brokers, config)
 	if err != nil {
-		return nil, fmt.Errorf("không thể khởi tạo Kafka producer: %w", err)
+		return nil, fmt.Errorf("không thể khởi tạo Kadocker-compose downfka producer: %w", err)
 	}
 	return &saramaProducer{syncProducer: producer}, nil
 }
@@ -43,7 +43,6 @@ func (p *saramaProducer) PublishMessage(topic string, message interface{}) error
 	return err
 }
 
-// ĐOẠN NÀY BỊ THIẾU: Thêm hàm Close để hoàn thiện Interface Producer
 func (p *saramaProducer) Close() error {
 	return p.syncProducer.Close()
 }

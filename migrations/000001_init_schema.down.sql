@@ -1,3 +1,5 @@
 DROP TABLE IF EXISTS vulnerabilities;
 
 DROP TABLE IF EXISTS scans;
+
+DROP TABLE IF EXISTS users;

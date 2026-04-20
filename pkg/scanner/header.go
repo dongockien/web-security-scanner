@@ -6,13 +6,15 @@ import (
 	"time"
 
 	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/httpclient"
 	"github.com/dongockien/web-security-scanner/pkg/util"
 	"github.com/google/uuid"
 )
 
 func CheckSecurityHeaders(ctx context.Context, targetURL string, scanID uuid.UUID, cookies map[string]string, rule *HeaderRule) []domain.Vulnerability {
 	var vulns []domain.Vulnerability
-	client := &http.Client{Timeout: 10 * time.Second}
+	// client := &http.Client{Timeout: 10 * time.Second}
+	client := httpclient.GlobalClient
 
 	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
 	if err != nil {

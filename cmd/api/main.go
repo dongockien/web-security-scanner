@@ -1,17 +1,23 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/dongockien/web-security-scanner/internal/core/handler"
 	"github.com/dongockien/web-security-scanner/internal/core/repository"
 	"github.com/dongockien/web-security-scanner/internal/core/service"
+	"github.com/dongockien/web-security-scanner/pkg/auth"
 	"github.com/dongockien/web-security-scanner/pkg/config"
 	"github.com/dongockien/web-security-scanner/pkg/kafka"
 	"github.com/dongockien/web-security-scanner/pkg/logger"
 	"github.com/dongockien/web-security-scanner/pkg/middleware"
 	"github.com/dongockien/web-security-scanner/pkg/postgres"
+	"github.com/dongockien/web-security-scanner/pkg/redis"
+	"github.com/dongockien/web-security-scanner/pkg/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 )
 
@@ -40,6 +46,11 @@ func main() {
 	defer db.Close()
 	logger.Log.Info("Successfully connected to PostgreSQL connection pool!")
 
+	if err := redis.InitRedis(cfg); err != nil {
+		logger.Log.Fatal("Failed to connect to Redis for API", zap.Error(err))
+	}
+	defer redis.Close()
+
 	// 4. Connect Kafka Producer
 	producer, err := kafka.NewProducer([]string{cfg.KafkaBrokers})
 	if err != nil {
@@ -56,11 +67,43 @@ func main() {
 	userRepo := repository.NewUserRepository(db)
 	authService := service.NewAuthService(userRepo)
 	authHandler := handler.NewAuthHandler(authService, cfg)
+
+	vulnConsumer, err := kafka.NewConsumer([]string{cfg.KafkaBrokers}, "api-vuln-group")
+	if err != nil {
+		logger.Log.Fatal("Failed to init Kafka Consumer for API", zap.Error(err))
+	}
+	defer vulnConsumer.Close()
+	go func() {
+		logger.Log.Info("API Server đang lắng nghe topic 'vuln-events'...")
+		if err := vulnConsumer.Start(context.Background(), []string{"vuln-events"}, &handler.VulConsumerHandler{}); err != nil {
+			logger.Log.Error("Lỗi Vuln Consumer", zap.Error(err))
+		}
+	}()
 	// 6. Setup Gin Router
 	if cfg.ServerMode == "production" {
 		gin.SetMode(gin.ReleaseMode)
 	}
-	router := gin.Default()
+	// Thay vì dùng gin.Default() in ra mọi thứ, ta cấu hình bộ lọc Log
+	router := gin.New()
+
+	// Cấu hình bỏ qua không in log cho đường dẫn /metrics
+	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{
+		SkipPaths: []string{"/metrics"},
+	}))
+	router.Use(gin.Recovery())
+	router.Use(middleware.CORS())
+
+	// CẤU HÌNH API METRICS VỚI CORS MỞ RỘNG (Public access)
+	router.GET("/metrics", func(c *gin.Context) {
+		// Bơm Header cho phép Frontend JS đọc trực tiếp (Ghi đè cấu hình CORS mặc định)
+		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
+		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET")
+
+		// Gọi handler chuẩn của Prometheus
+		promhttp.Handler().ServeHTTP(c.Writer, c.Request)
+	})
+
+	go websocket.GlobalHub.Run()
 
 	v1 := router.Group("/api/v1")
 	{
@@ -68,12 +111,32 @@ func main() {
 		scans := v1.Group("/scans")
 		scans.Use(middleware.JWTAuth(cfg.JWTSecret))
 		{
-			scans.POST("", scanHandler.CreateScan)
+			scans.POST("", middleware.RateLimit(redis.Client, "5-M"), scanHandler.CreateScan)
 			scans.GET("/:id", scanHandler.GetScan)
 			scans.GET("", scanHandler.GetScans)
+			scans.GET("/:id/summary", scanHandler.GetScanSummary)
 		}
 	}
+	// CỔNG WEBSOCKET BẢO MẬT (Chỉ cho phép kết nối khi có Token hợp lệ)
+	router.GET("/ws", func(c *gin.Context) {
+		tokenString := c.Query("token")
+		if tokenString == "" {
+			logger.Log.Warn("Từ chối kết nối WebSocket: Thiếu token")
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Thiếu token xác thực"})
+			return
+		}
 
+		// Sử dụng package auth để kiểm tra token
+		_, err := auth.ValidateToken(tokenString, cfg.JWTSecret)
+		if err != nil {
+			logger.Log.Warn("Từ chối kết nối WebSocket: Token không hợp lệ", zap.Error(err))
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Token hết hạn hoặc không hợp lệ"})
+			return
+		}
+
+		// Nếu hợp lệ, nâng cấp kết nối lên WebSocket
+		websocket.ServeWS(c)
+	})
 	// 7. Start Server
 	serverAddr := fmt.Sprintf(":%s", cfg.ServerPort)
 	logger.Log.Info("API Server is running", zap.String("address", serverAddr))

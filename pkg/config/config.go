@@ -19,8 +19,10 @@ type Config struct {
 	RedisPort     string `mapstructure:"REDIS_PORT"`
 	RedisPassword string `mapstructure:"REDIS_PASSWORD"`
 
-	KafkaBrokers string `mapstructure:"KAFKA_BROKERS"`
-	JWTSecret    string `mapstructure:"JWT_SECRET"`
+	KafkaBrokers    string `mapstructure:"KAFKA_BROKERS"`
+	JWTSecret       string `mapstructure:"JWT_SECRET"`
+	WorkerPoolSize  int    `mapstructure:"WORKER_POOL_SIZE"`
+	MaxConnsPerHost int    `mapstructure:"MAX_CONNS_PER_HOST"`
 }
 
 func LoadConfig(path string) (*Config, error) {

@@ -14,6 +14,14 @@
     "X-Content-Type-Options": {
       "cwe": "CWE-693",
       "evidence": "Missing X-Content-Type-Options (Nguy cơ bị MIME Sniffing)"
+    },
+    "Content-Security-Policy": {
+      "cwe": "CWE-352",
+      "evidence": "Missing CSP Header (Không có lớp phòng thủ chuyên sâu chống lại XSS)"
+    },
+    "Referrer-Policy": {
+      "cwe": "CWE-200",
+      "evidence": "Missing Referrer-Policy (Nguy cơ rò rỉ thông tin đường dẫn nhạy cảm sang domain khác)"
     }
   }
 }

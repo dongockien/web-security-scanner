@@ -37,7 +37,7 @@ func (s *authService) Login(ctx context.Context, username string, password strin
 		return "", errors.New("sai tài khoản hoặc mật khẩu")
 	}
 
-	token, err := auth.GenerateToken(user.Username, user.Role, jwtSecret)
+	token, err := auth.GenerateToken(user.ID.String(), user.Username, user.Role, jwtSecret)
 	if err != nil {
 		return "", errors.New("hệ thống không thể cấp token lúc này")
 	}

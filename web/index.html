@@ -1,0 +1,961 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Enterprise DAST Platform</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+    
+    <script>
+        tailwind.config = { theme: { extend: { colors: { slate: { 850: '#111827', 900: '#0b1120' } } } } }
+    </script>
+    <style>
+        body { background-color: #0f172a; margin: 0; overflow: hidden; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+        
+        .custom-scrollbar::-webkit-scrollbar { width: 5px; height: 5px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #334155; border-radius: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #475569; }
+        
+        .log-enter { animation: slideIn 0.2s ease-out forwards; }
+        @keyframes slideIn { 0% { opacity: 0; transform: translateX(-10px); } 100% { opacity: 1; transform: translateX(0); } }
+        
+        .bg-grid-pattern { background-image: linear-gradient(to right, #1e293b 1px, transparent 1px), linear-gradient(to bottom, #1e293b 1px, transparent 1px); background-size: 40px 40px; }
+        .bg-glow { background: radial-gradient(circle at 50% 50%, rgba(59, 130, 246, 0.1) 0%, transparent 50%); }
+
+      /* Tăng width, height lên 100px, tăng độ tỏa sáng (box-shadow) */
+        .radar-container { position: relative; width: 100px; height: 100px; border-radius: 50%; border: 2px solid rgba(59, 130, 246, 0.4); overflow: hidden; margin: 0 auto; box-shadow: 0 0 25px rgba(59, 130, 246, 0.2); }
+        .radar-container::before { content: ''; position: absolute; top: 50%; left: 50%; width: 50%; height: 50%; background: linear-gradient(45deg, rgba(59, 130, 246, 0) 0%, rgba(59, 130, 246, 0.8) 100%); transform-origin: 0% 0%; animation: radar-spin 2s linear infinite; }
+        .radar-container::after { content: ''; position: absolute; inset: 1px; border-radius: 50%; background: #060a13; }
+        
+        /* Tăng font-size lên 12px, giãn chữ rộng hơn để trông hầm hố */
+        .radar-dot { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #3b82f6; z-index: 10; font-weight: 900; font-size: 12px; letter-spacing: 3px; }
+        @keyframes radar-spin { 100% { transform: rotate(360deg); }}
+        
+        .tooltip-wrapper { position: relative; display: inline-flex; align-items: center; cursor: help; color: #64748b; }
+        .tooltip-wrapper:hover { color: #94a3b8; }
+        .tooltip-text { visibility: hidden; opacity: 0; position: absolute; bottom: 130%; left: 50%; transform: translateX(-50%); background-color: #1e293b; color: #cbd5e1; text-align: center; padding: 6px 10px; border-radius: 4px; font-size: 10px; white-space: nowrap; z-index: 50; transition: opacity 0.2s; border: 1px solid #334155; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2); font-weight: 500; pointer-events: none; }
+        .tooltip-text::after { content: ""; position: absolute; top: 100%; left: 50%; margin-left: -5px; border-width: 5px; border-style: solid; border-color: #334155 transparent transparent transparent; }
+        .tooltip-wrapper:hover .tooltip-text { visibility: visible; opacity: 1; }
+
+        .btn-press { transition: all 0.15s ease; }
+        .btn-press:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(59, 130, 246, 0.2); }
+        .btn-press:active { transform: translateY(0); box-shadow: none; }
+        .input-glow:focus { box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2); border-color: #3b82f6; }
+    </style>
+</head>
+<body class="text-slate-300 font-sans h-screen overflow-hidden bg-[#0a0f18] text-[13px]">
+
+    <div id="overlay" class="absolute inset-0 z-50 flex items-center justify-center transition-opacity duration-500 bg-slate-950">
+        <div class="absolute inset-0 bg-grid-pattern opacity-[0.03]"></div>
+        <div class="absolute inset-0 bg-glow opacity-50"></div>
+        <div class="relative bg-slate-900/80 backdrop-blur-xl border border-slate-700/50 p-8 rounded-2xl shadow-2xl w-[380px]">
+            <div class="text-center mb-8 mt-2">
+                <div class="w-14 h-14 mx-auto bg-blue-500/10 rounded-xl flex items-center justify-center border border-blue-500/20 mb-4 shadow-[0_0_15px_rgba(59,130,246,0.1)]">
+                    <svg class="w-7 h-7 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path></svg>
+                </div>
+                <h2 class="text-xl font-bold text-white tracking-wide">DAST Enterprise</h2>
+                <p class="text-slate-400 text-[10px] mt-1.5 uppercase tracking-widest font-semibold">Security Operations Center</p>
+            </div>
+            <div class="space-y-5">
+                <div>
+                    <label class="text-[10px] text-slate-400 font-bold uppercase tracking-wider block mb-1.5">Operator ID</label>
+                    <input type="text" id="sys-user" value="admin" class="w-full bg-slate-950/50 border border-slate-700 rounded-lg p-3 text-sm text-white input-glow focus:outline-none transition-all" placeholder="Enter username">
+                </div>
+                <div>
+                    <label class="text-[10px] text-slate-400 font-bold uppercase tracking-wider block mb-1.5">Access Key</label>
+                    <input type="password" id="sys-pass" value="admin123" class="w-full bg-slate-950/50 border border-slate-700 rounded-lg p-3 text-sm text-white input-glow focus:outline-none transition-all" placeholder="••••••••" onkeypress="if(event.key === 'Enter') loginSystem()">
+                </div>
+                <button onclick="loginSystem()" class="w-full bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold py-3 rounded-lg transition-all mt-4 btn-press text-[11px] uppercase tracking-widest shadow-lg shadow-blue-900/30">
+                    Initialize Session
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <div id="dashboard-wrapper" class="flex w-full h-full opacity-30 pointer-events-none transition-opacity duration-500">
+        
+        <aside class="w-[200px] bg-slate-900 border-r border-slate-800 flex flex-col flex-shrink-0 z-10 hidden lg:flex shadow-xl">
+            <div class="h-[64px] border-b border-slate-800/80 flex items-center px-5 gap-2.5">
+                <div class="w-8 h-8 rounded-lg bg-blue-500/10 flex items-center justify-center border border-blue-500/20">
+                    <svg class="w-4 h-4 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+                </div>
+                <span class="text-sm font-black text-white tracking-wider">DAST<span class="font-normal text-slate-400 ml-1 text-[10px] tracking-normal">ENT</span></span>
+            </div>
+            
+            <div class="p-3 flex-1 space-y-1.5 mt-2">
+                <p class="text-[9px] font-bold text-slate-500 uppercase tracking-widest px-2 mb-3">Monitoring</p>
+                <button onclick="switchTab('live')" id="side-nav-live" class="w-full flex items-center px-3 py-2.5 bg-blue-600/10 text-blue-400 rounded-md font-semibold text-xs border border-blue-500/20 transition-all btn-press shadow-sm">
+                    <svg class="w-4 h-4 mr-2.5 opacity-80" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg> Live Feed
+                </button>
+                <button onclick="switchTab('history')" id="side-nav-history" class="w-full flex items-center px-3 py-2.5 text-slate-400 hover:text-white hover:bg-slate-800/50 rounded-md font-semibold text-xs transition-all border border-transparent btn-press">
+                    <svg class="w-4 h-4 mr-2.5 opacity-70" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg> Scan Reports
+                </button>
+            </div>
+            
+            <div class="p-4 border-t border-slate-800/80">
+                <div id="ws-status-sidebar" class="flex items-center justify-center text-[10px] font-bold tracking-wide px-3 py-2 rounded bg-slate-850 border border-slate-700/50 text-slate-400 shadow-inner">
+                    <span class="w-1.5 h-1.5 rounded-full bg-slate-500 mr-2"></span> OFFLINE
+                </div>
+                <button onclick="logoutSystem()" class="w-full mt-2.5 text-[10px] font-bold text-slate-500 hover:text-red-400 transition-colors py-2 text-center border border-transparent hover:border-red-500/20 rounded hover:bg-red-500/10 btn-press uppercase tracking-widest">
+                    Terminate
+                </button>
+            </div>
+        </aside>
+
+        <div class="flex-1 flex flex-col h-full overflow-hidden relative bg-[#060a13]">
+            
+            <header class="h-[64px] bg-slate-900/50 backdrop-blur-md border-b border-slate-800/80 flex items-center justify-between px-6 flex-shrink-0 sticky top-0 z-20">
+                <h2 class="text-sm font-bold text-slate-200 tracking-wide">Vulnerability Intelligence</h2>
+                <div class="flex items-center gap-4">
+                    <div id="ws-status-header" class="hidden lg:flex items-center text-[9px] font-bold px-2.5 py-1 rounded bg-slate-800 border border-slate-700/50 text-slate-400 uppercase tracking-widest shadow-inner">
+                        <span class="w-1.5 h-1.5 rounded-full bg-slate-500 mr-1.5"></span> Engine Offline
+                    </div>
+                    <div class="h-6 w-px bg-slate-700/50 hidden md:block"></div>
+                    <div class="text-right hidden md:block">
+                        <p class="text-[11px] font-bold text-white leading-none">Administrator</p>
+                        <p class="text-[9px] text-slate-400 uppercase tracking-widest mt-1">SOC Analyst</p>
+                    </div>
+                    <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center text-white text-xs font-black shadow-lg shadow-blue-500/20 border border-blue-400/30">A</div>
+                </div>
+            </header>
+
+            <div class="flex-1 overflow-y-auto custom-scrollbar p-5 lg:p-6" id="main-content-scroll">
+                <div class="w-full mx-auto flex flex-col gap-6 min-h-min pb-10">
+                    
+                    <div class="grid grid-cols-2 md:grid-cols-4 gap-4 lg:gap-5 flex-shrink-0">
+                        <div class="bg-slate-850/80 p-4 rounded-xl border border-slate-700/50 flex items-center justify-between shadow-sm hover:bg-slate-800 transition-colors">
+                            <div>
+                                <p class="text-[9px] text-slate-400 font-bold uppercase tracking-widest mb-1.5">Total Vulnerabilities</p>
+                                <p class="text-3xl font-black text-red-400 leading-none" id="stat-vulns">0</p>
+                            </div>
+                            <div class="p-3 bg-red-500/10 rounded-lg border border-red-500/10"><svg class="w-6 h-6 text-red-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg></div>
+                        </div>
+                        <div class="bg-slate-850/80 p-4 rounded-xl border border-slate-700/50 flex items-center justify-between shadow-sm hover:bg-slate-800 transition-colors">
+                            <div>
+                                <div class="flex items-center gap-1.5 mb-1.5 cursor-help tooltip-wrapper">
+                                    <p class="text-[9px] text-slate-400 font-bold uppercase tracking-widest">Attack Surface</p>
+                                    <svg class="w-3 h-3 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                    <span class="tooltip-text">Tổng số Endpoints/APIs thu thập được</span>
+                                </div>
+                                <p class="text-3xl font-black text-blue-400 leading-none" id="stat-urls">0</p>
+                            </div>
+                            <div class="p-3 bg-blue-500/10 rounded-lg border border-blue-500/10"><svg class="w-6 h-6 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"></path></svg></div>
+                        </div>
+                        <div class="bg-slate-850/80 p-4 rounded-xl border border-slate-700/50 flex items-center justify-between shadow-sm hover:bg-slate-800 transition-colors">
+                            <div>
+                                <div class="flex items-center gap-1.5 mb-1.5 cursor-help tooltip-wrapper">
+                                    <p class="text-[9px] text-slate-400 font-bold uppercase tracking-widest">Active Goroutines</p>
+                                    <svg class="w-3 h-3 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                    <span class="tooltip-text">Real-time concurrency metric từ API Backend</span>
+                                </div>
+                                <p class="text-3xl font-black text-purple-400 leading-none" id="stat-goroutines"><span class="text-slate-500/50 font-bold text-2xl">N/A</span></p>
+                            </div>
+                            <div class="p-3 bg-purple-500/10 rounded-lg border border-purple-500/10"><svg class="w-6 h-6 text-purple-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg></div>
+                        </div>
+                        <div class="bg-slate-850/80 p-4 rounded-xl border border-slate-700/50 flex items-center justify-between shadow-sm hover:bg-slate-800 transition-colors">
+                            <div>
+                                <p class="text-[9px] text-slate-400 font-bold uppercase tracking-widest mb-1.5">Engine Status</p>
+                                <p class="text-xl font-black text-slate-500/70 uppercase tracking-widest leading-none mt-2" id="stat-worker">STANDBY</p>
+                            </div>
+                            <div class="p-3 bg-slate-500/10 rounded-lg border border-slate-500/10"><svg class="w-6 h-6 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg></div>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-col xl:flex-row gap-5 lg:gap-6 items-start w-full">
+                        
+                        <div class="w-full xl:w-[360px] flex-shrink-0 flex flex-col gap-5 lg:gap-6 sticky top-0">
+                            
+                            <div class="bg-slate-850 p-5 rounded-xl border border-slate-700/80 shadow-md">
+                                <h2 class="text-xs font-bold text-white mb-4 uppercase tracking-widest flex items-center">
+                                    <span class="w-1.5 h-4 bg-blue-500 rounded-full mr-2"></span>
+                                    Scan Configuration
+                                </h2>
+                                <div class="space-y-4">
+                                    <div>
+                                        <label class="text-[10px] text-slate-400 font-bold uppercase tracking-wider block mb-1.5">Scan Target Type</label>
+                                        <select id="scan-type" class="w-full bg-slate-900/80 border border-slate-700 rounded-md p-2 text-xs text-slate-200 input-glow focus:outline-none transition-colors cursor-pointer">
+                                            <option value="web">Web Application (Crawler)</option>
+                                            <option value="api">REST API (Swagger Docs)</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label class="text-[10px] text-slate-400 font-bold uppercase tracking-wider block mb-1.5">Target Endpoint</label>
+                                        <input type="text" id="target-url" value="http://localhost:9090" class="w-full bg-slate-900/80 border border-slate-700 rounded-md p-2 text-xs text-slate-200 font-mono input-glow focus:outline-none transition-colors" placeholder="http://domain.com">
+                                    </div>
+
+                                    <div class="p-3 bg-slate-900/50 border border-slate-700/50 rounded-lg">
+                                        <label class="text-[10px] font-bold text-yellow-500/90 uppercase tracking-wider flex items-center mb-2.5">
+                                            <svg class="w-3.5 h-3.5 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg> Target Credentials
+                                        </label>
+                                        <select id="auth-profile" class="w-full bg-slate-800 border border-slate-700/80 rounded p-1.5 text-[11px] text-slate-300 input-glow focus:outline-none transition-colors cursor-pointer" onchange="toggleCustomAuth()">
+                                            <option value="none">No Auth (Public Route)</option>
+                                            <option value="dvwa_admin" selected>Profile: DVWA Admin</option>
+                                            <option value="custom">Custom Credentials...</option>
+                                        </select>
+                                        
+                                        <div id="custom-auth-fields" class="hidden mt-2.5 space-y-2 pt-2.5 border-t border-slate-700/50">
+                                            <input type="text" id="login-url" class="w-full bg-slate-800/80 border border-slate-700 rounded p-1.5 text-[11px] text-slate-300 font-mono input-glow focus:outline-none placeholder-slate-500" placeholder="Endpoint (e.g. /login.php)">
+                                            <div class="grid grid-cols-2 gap-2">
+                                                <input type="text" id="target-user" class="w-full bg-slate-800/80 border border-slate-700 rounded p-1.5 text-[11px] text-slate-300 input-glow focus:outline-none placeholder-slate-500" placeholder="User">
+                                                <input type="password" id="target-pass" class="w-full bg-slate-800/80 border border-slate-700 rounded p-1.5 text-[11px] text-slate-300 input-glow focus:outline-none placeholder-slate-500" placeholder="Pass">
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div>
+                                        <button onclick="toggleAdvanced()" class="text-[11px] text-blue-400 hover:text-blue-300 flex items-center transition-colors font-bold uppercase tracking-wide w-full py-1">
+                                            <svg id="adv-icon" class="w-3.5 h-3.5 mr-1.5 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+                                            Advanced Config
+                                        </button>
+                                        <div id="advanced-config" class="hidden mt-2 p-3 bg-slate-900/30 border border-slate-700/50 rounded-lg space-y-3">
+                                            <div>
+                                                <div class="flex items-center gap-1 mb-1 tooltip-wrapper cursor-help">
+                                                    <label class="text-[9px] text-slate-400 uppercase font-bold block">Rate Limit (RPS)</label>
+                                                    <svg class="w-3 h-3 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                                    <span class="tooltip-text">Limits request speed. Keep <= 20 for DVWA Lab.</span>
+                                                </div>
+                                                <input type="number" id="cfg-rps" value="20" class="w-full bg-slate-800/80 border border-slate-700 rounded p-1.5 text-[11px] text-slate-300 input-glow focus:outline-none font-mono">
+                                            </div>
+                                            <div>
+                                                <div class="flex items-center gap-1 mb-1 tooltip-wrapper cursor-help">
+                                                    <label class="text-[9px] text-slate-400 uppercase font-bold block">Exclude Paths</label>
+                                                    <svg class="w-3 h-3 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                                    <span class="tooltip-text">Comma-separated paths to ignore during crawl.</span>
+                                                </div>
+                                                <input type="text" id="cfg-exclude" value="logout,setup.php,security.php,phpinfo.php" class="w-full bg-slate-800/80 border border-slate-700 rounded p-1.5 text-[11px] text-slate-300 font-mono input-glow focus:outline-none">
+                                            </div>
+                                         <div class="flex items-center mt-2 pt-2 border-t border-slate-700/50 tooltip-wrapper cursor-help">
+                                                <input type="checkbox" id="cfg-safemode" class="w-3 h-3 text-blue-600 bg-slate-800 border-slate-700 rounded focus:ring-blue-500/50 cursor-pointer">
+                                                <label for="cfg-safemode" class="ml-2 text-[10px] text-slate-300 font-bold uppercase tracking-wider cursor-pointer">Safe Mode</label>
+                                                <span class="tooltip-text w-56 whitespace-normal normal-case tracking-normal text-left font-medium leading-relaxed">
+                                                    Skips destructive HTTP methods (POST, PUT, PATCH, DELETE) to prevent modifying or deleting target data.
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <button onclick="startScan()" class="w-full mt-1 bg-blue-600 hover:bg-blue-500 text-white font-bold py-2.5 rounded-lg shadow-lg shadow-blue-900/20 btn-press uppercase tracking-widest text-[11px]">
+                                        Execute Scan
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div class="bg-slate-850 p-5 rounded-xl border border-slate-700/80 shadow-md flex flex-col h-[280px]">
+                                <h2 class="text-[10px] font-bold text-slate-400 mb-1 uppercase tracking-widest text-center">Severity Distribution</h2>
+                                <div class="relative w-full flex-1">
+                                    <div class="absolute inset-0 flex justify-center items-center p-2">
+                                        <canvas id="severityChart"></canvas>
+                                    </div>
+                                    <div class="absolute inset-0 flex flex-col items-center justify-center pointer-events-none mt-1">
+                                        <span class="text-3xl font-black text-white leading-none" id="chart-total">0</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="flex-1 bg-slate-850 rounded-xl border border-slate-700/80 shadow-md flex flex-col min-w-0 overflow-hidden h-[750px]">
+                            
+                            <div class="px-5 py-0 border-b border-slate-700/80 flex justify-between items-end bg-slate-900/30 pt-3 flex-shrink-0">
+                                <div class="flex gap-6">
+                                    <button onclick="switchTab('live')" id="tab-live" class="pb-2.5 text-[11px] font-bold uppercase tracking-widest text-blue-400 border-b-2 border-blue-500 transition-colors">Vulnerability Feed</button>
+                                    <button onclick="switchTab('history')" id="tab-history" class="pb-2.5 text-[11px] font-bold uppercase tracking-widest text-slate-500 hover:text-slate-300 border-b-2 border-transparent transition-colors">Scan History</button>
+                                </div>
+                                <div class="flex items-center gap-4 pb-2">
+                                    <button onclick="clearLogs()" class="text-[9px] uppercase font-bold text-slate-500 hover:text-slate-300 transition-colors flex items-center btn-press bg-slate-800/50 px-2 py-1 rounded" title="Dọn dẹp Console">
+                                        <svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg> Clear
+                                    </button>
+                                    <div class="hidden sm:flex gap-1.5 opacity-80">
+                                        <span class="w-2.5 h-2.5 rounded-full bg-red-500/80 border border-red-400/50"></span>
+                                        <span class="w-2.5 h-2.5 rounded-full bg-yellow-500/80 border border-yellow-400/50"></span>
+                                        <span class="w-2.5 h-2.5 rounded-full bg-green-500/80 border border-green-400/50"></span>
+                                    </div>
+                                </div>
+                            </div>
+                            
+                            <div id="live-view" class="flex-1 flex flex-col relative bg-[#060a13] min-h-0">
+                                <div class="h-[130px] border-b border-slate-800/80 p-2 relative flex-shrink-0 bg-slate-900/20">
+                                    <div class="absolute top-2 left-3 text-[9px] text-slate-500 uppercase tracking-widest font-bold z-10">Detection Rate (Vulns / 2s)</div>
+                                    <div class="absolute inset-0 pt-6 pb-1 px-1"><canvas id="trendChart"></canvas></div>
+                                </div>
+                                
+                                <div id="live-logs" class="p-4 flex-1 overflow-y-auto custom-scrollbar font-mono text-sm relative">
+                                    <div class="absolute inset-0 flex flex-col items-center justify-center pointer-events-none" id="empty-state">
+                                        <div class="text-slate-600 italic font-sans tracking-wide">System Ready. Waiting for target connection...</div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div id="history-view" class="hidden flex-1 flex flex-col bg-[#060a13] p-5 min-h-0">
+                                <div class="overflow-y-auto flex-1 custom-scrollbar bg-slate-900/40 rounded-lg border border-slate-800/80 shadow-inner">
+                                    <table class="w-full text-left text-sm text-slate-400 border-collapse">
+                                        <thead class="text-[10px] uppercase bg-slate-800/90 text-slate-300 sticky top-0 shadow-md z-10 backdrop-blur-sm">
+                                            <tr>
+                                                <th class="px-4 py-3 rounded-tl-lg font-bold tracking-wider">Scan ID</th>
+                                                <th class="px-4 py-3 font-bold tracking-wider">Target Domain</th>
+                                                <th class="px-4 py-3 font-bold tracking-wider">Status</th>
+                                                <th class="px-4 py-3 font-bold tracking-wider">Vulns</th>
+                                                <th class="px-4 py-3 font-bold tracking-wider">Timestamp</th>
+                                                <th class="px-4 py-3 rounded-tr-lg text-right font-bold tracking-wider">Action</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="scan-history-body" class="divide-y divide-slate-800/50"></tbody>
+                                    </table>
+                                </div>
+                                <div class="mt-4 flex justify-between items-center flex-shrink-0">
+                                    <span id="pagination-info" class="text-[10px] text-slate-500 font-bold uppercase tracking-wider">Showing 0 scans</span>
+                                    <div class="flex gap-2">
+                                        <button onclick="changePage(-1)" id="btn-prev" class="px-3 py-1.5 bg-slate-800/80 text-slate-300 rounded border border-slate-700 hover:bg-slate-700 hover:text-white disabled:opacity-30 disabled:cursor-not-allowed transition-colors btn-press text-xs font-semibold">Prev</button>
+                                        <button onclick="changePage(1)" id="btn-next" class="px-3 py-1.5 bg-slate-800/80 text-slate-300 rounded border border-slate-700 hover:bg-slate-700 hover:text-white disabled:opacity-30 disabled:cursor-not-allowed transition-colors btn-press text-xs font-semibold">Next</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="scan-detail-modal" class="fixed inset-y-0 right-0 w-full max-w-3xl bg-slate-900 border-l border-slate-700 shadow-2xl transform translate-x-full transition-transform duration-300 ease-in-out z-50 flex flex-col flex-shrink-0">
+        <div class="px-6 py-4 border-b border-slate-800 flex justify-between items-center bg-slate-850 flex-shrink-0 shadow-sm">
+            <h3 class="text-sm font-bold text-white flex items-center gap-2 uppercase tracking-wide">
+                <svg class="w-4 h-4 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path></svg>
+                Detailed Report <span id="modal-scan-id" class="text-xs font-mono text-slate-500 ml-2 normal-case"></span>
+            </h3>
+            <div class="flex gap-2">
+                <button onclick="exportToPDF()" class="bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-[11px] font-bold px-3 py-1.5 rounded flex items-center btn-press shadow-md uppercase tracking-wider border border-emerald-400/20">
+                    <svg class="w-3.5 h-3.5 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg> Export PDF
+                </button>
+                <button onclick="closeScanDetail()" class="text-slate-400 hover:text-white transition-colors bg-slate-800 hover:bg-slate-700 p-1.5 rounded border border-slate-700">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                </button>
+            </div>
+        </div>
+        <div class="p-5 overflow-y-auto flex-1 custom-scrollbar bg-[#060a13]" id="modal-content"></div>
+    </div>
+    <div id="modal-backdrop" onclick="closeScanDetail()" class="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-40 hidden transition-opacity duration-300"></div>
+
+    <script>
+        const API_URL = "http://localhost:8088/api/v1";
+        const WS_URL = "ws://localhost:8088/ws";
+        let jwtToken = "";
+        let ws = null;
+        
+        let vulnCounter = 0;
+        let chartData = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+        let severityChart = null;
+        let trendChart = null; 
+        
+        let trendInterval = null; 
+        let goroutineInterval = null;
+        let pollingInterval = null;
+        let wsReconnectTimer = null; 
+        
+        let isFirstLoad = true;
+        let currentPage = 1;
+        let totalPages = 1;
+        let pollFailCount = 0; 
+        let activeScanId = null;
+
+        let wsQueue = [];
+        let isQueueRunning = false;
+        let lastVulnCountForTrend = 0;
+
+        const Toast = Swal.mixin({
+            toast: true, position: 'top-end', showConfirmButton: false, timer: 3000, timerProgressBar: true, background: '#1e293b', color: '#f8fafc'
+        });
+
+        // 1. SANITIZE XSS
+        function escapeHTML(str) {
+            if (str === null || str === undefined) return 'N/A';
+            return String(str).replace(/[&<>'"]/g, tag => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag]));
+        }
+
+        // 2. KHỞI TẠO BIỂU ĐỒ (Chạy đúng 1 lần khi load trang)
+        function initCharts() {
+            if(severityChart) severityChart.destroy();
+            if(trendChart) trendChart.destroy();
+
+            const ctxDonut = document.getElementById('severityChart').getContext('2d');
+            severityChart = new Chart(ctxDonut, {
+                type: 'doughnut',
+                data: { labels: ['Critical', 'High', 'Medium', 'Low', 'Info'], datasets: [{ data: [0, 0, 0, 0, 0], backgroundColor: ['#ef4444', '#f97316', '#eab308', '#3b82f6', '#64748b'], borderWidth: 0, cutout: '80%', hoverOffset: 4 }] },
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { backgroundColor: '#1e293b', titleColor: '#fff', bodyColor: '#cbd5e1', borderColor: '#334155', borderWidth: 1, padding: 8, displayColors: true, boxWidth: 8, boxHeight: 8, boxPadding: 4, cornerRadius: 4 } }, layout: { padding: 10 } }
+            });
+
+            const ctxLine = document.getElementById('trendChart').getContext('2d');
+            trendChart = new Chart(ctxLine, {
+                type: 'line',
+                data: { labels: [], datasets: [{ label: 'Vulns/2s', data: [], borderColor: '#3b82f6', backgroundColor: 'rgba(59, 130, 246, 0.1)', borderWidth: 1.5, fill: true, tension: 0.3, pointRadius: 0, pointHoverRadius: 3 }] },
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { enabled: false } }, scales: { x: { display: false }, y: { display: true, beginAtZero: true, grid: { color: 'rgba(255,255,255,0.03)' }, border: { dash: [4, 4], display: false }, ticks: { color: '#475569', stepSize: 1, font: {size: 9}, padding: 8 } } }, layout: { padding: { left: -5, bottom: -5 } }, animation: { duration: 0 } }
+            });
+        }
+        document.addEventListener("DOMContentLoaded", initCharts);
+
+        // 3. QUẢN LÝ TIẾN TRÌNH NGẦM
+        function startGlobalTimers() {
+            stopAllTimers(); 
+
+            trendInterval = setInterval(() => {
+                const statusText = document.getElementById('stat-worker') ? document.getElementById('stat-worker').innerText : "";
+                if (jwtToken !== "" && activeScanId !== null && statusText.includes('SCANNING')) {
+                    const currentRate = Math.max(0, vulnCounter - lastVulnCountForTrend);
+                    lastVulnCountForTrend = vulnCounter;
+                    
+                    const timeStr = new Date().toLocaleTimeString('vi-VN', { hour12: false });
+                    trendChart.data.labels.push(timeStr);
+                    trendChart.data.datasets[0].data.push(currentRate);
+                    
+                    if(trendChart.data.labels.length > 30) { 
+                        trendChart.data.labels.shift();
+                        trendChart.data.datasets[0].data.shift();
+                    }
+                    trendChart.update();
+                }
+            }, 2000);
+
+            goroutineInterval = setInterval(async () => {
+                if (jwtToken !== "") {
+                    try {
+                        const res = await fetch('http://localhost:8088/metrics');
+                        if (res.ok) {
+                            const text = await res.text();
+                            const match = text.match(/^go_goroutines\s+(\d+)/m);
+                            if (match && match[1]) {
+                                const goEl = document.getElementById('stat-goroutines');
+                                if (goEl) goEl.innerHTML = `${match[1]} <span class="text-[10px] font-normal text-slate-500 uppercase">Threads</span>`;
+                            }
+                        }
+              } catch (e) {
+                        const goEl = document.getElementById('stat-goroutines');
+                        if (goEl && !goEl.innerText.includes("N/A")) {
+                            // Tối ưu UX: Chuyển N/A sang màu cảnh báo (vàng cam) và thêm Tooltip giải thích lỗi kết nối
+                            goEl.innerHTML = `
+                                <div class="tooltip-wrapper cursor-help">
+                                    <span class="text-orange-400/80 font-bold text-2xl border-b border-dashed border-orange-400/50 pb-0.5">N/A</span>
+                                    <span class="tooltip-text w-48 whitespace-normal text-left tracking-normal normal-case font-medium leading-relaxed">
+                                        Metrics endpoint unreachable.<br>Verify Backend Status or CORS policy on /metrics.
+                                    </span>
+                                </div>
+                            `;
+                        }
+                    }
+                }
+            }, 3000);
+        }
+
+        function stopAllTimers() {
+            if (trendInterval) { clearInterval(trendInterval); trendInterval = null; }
+            if (goroutineInterval) { clearInterval(goroutineInterval); goroutineInterval = null; }
+            if (pollingInterval) { clearInterval(pollingInterval); pollingInterval = null; }
+            if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+        }
+
+        // 4. TIỆN ÍCH GIAO DIỆN
+        function toggleAdvanced() {
+            const div = document.getElementById('advanced-config');
+            const icon = document.getElementById('adv-icon');
+            div.classList.toggle('hidden');
+            icon.style.transform = div.classList.contains('hidden') ? 'rotate(0deg)' : 'rotate(90deg)';
+        }
+
+        function toggleCustomAuth() {
+            const val = document.getElementById('auth-profile').value;
+            const customDiv = document.getElementById('custom-auth-fields');
+            if (val === 'custom') customDiv.classList.remove('hidden');
+            else customDiv.classList.add('hidden');
+        }
+
+        function clearLogs() {
+            document.getElementById('live-logs').innerHTML = `
+                <div class="absolute inset-0 flex flex-col items-center justify-center pointer-events-none" id="empty-state">
+                    <div class="text-slate-600 italic text-xs font-sans tracking-wide">Logs cleared. Monitoring active...</div>
+                </div>`;
+        }
+
+        function switchTab(tab) {
+            document.getElementById('live-view').classList.toggle('hidden', tab !== 'live');
+            document.getElementById('history-view').classList.toggle('hidden', tab !== 'history');
+            
+            document.getElementById('tab-live').className = `pb-2.5 text-[11px] font-bold uppercase tracking-widest transition-colors ${tab==='live'?'text-blue-400 border-b-2 border-blue-500':'text-slate-500 border-b-2 border-transparent hover:text-slate-300'}`;
+            document.getElementById('tab-history').className = `pb-2.5 text-[11px] font-bold uppercase tracking-widest transition-colors ${tab==='history'?'text-blue-400 border-b-2 border-blue-500':'text-slate-500 border-b-2 border-transparent hover:text-slate-300'}`;
+            
+            const sideLive = document.getElementById('side-nav-live');
+            const sideHistory = document.getElementById('side-nav-history');
+            
+            const activeClass = "w-full flex items-center px-3 py-2 bg-blue-600/10 text-blue-400 rounded-md font-medium text-sm border border-blue-500/20 transition-colors btn-press";
+            const inactiveClass = "w-full flex items-center px-3 py-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-md font-medium text-sm transition-colors border border-transparent btn-press";
+
+            if(tab === 'live') {
+                sideLive.className = activeClass;
+                sideLive.querySelector('svg').classList.add('opacity-80');
+                sideHistory.className = inactiveClass;
+                sideHistory.querySelector('svg').classList.remove('opacity-80');
+            } else {
+                sideHistory.className = activeClass;
+                sideHistory.querySelector('svg').classList.add('opacity-80');
+                sideLive.className = inactiveClass;
+                sideLive.querySelector('svg').classList.remove('opacity-80');
+                loadScans(currentPage);
+            }
+        }
+
+        // 5. XÁC THỰC VÀ BẢO MẬT (Sạch sẽ, không gọi ID thừa)
+        function logoutSystem() {
+            jwtToken = "";
+            if (ws) { ws.close(); ws = null; }
+            stopAllTimers(); 
+            
+            Swal.fire({
+                title: 'Session Terminated', text: 'Secure Gateway has been locked.', icon: 'info',
+                background: '#0f172a', color: '#fff', confirmButtonColor: '#3b82f6',
+                customClass: { popup: 'border border-slate-700 rounded-xl' }
+            }).then(() => {
+                const overlay = document.getElementById('overlay');
+                overlay.classList.remove('hidden');
+                setTimeout(() => overlay.style.opacity = '1', 50);
+                
+                document.getElementById('dashboard-wrapper').classList.add('opacity-30', 'pointer-events-none');
+                
+                document.getElementById('ws-status-header').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-slate-500 mr-1.5"></span> Engine Offline';
+                document.getElementById('ws-status-sidebar').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-slate-500 mr-2"></span> OFFLINE';
+            });
+        }
+
+        async function fetchWithTimeout(resource, options = {}) {
+            const { timeout = 12000 } = options;
+            const controller = new AbortController();
+            const id = setTimeout(() => controller.abort(), timeout);
+            try {
+                const response = await fetch(resource, { ...options, signal: controller.signal });
+                clearTimeout(id);
+                return response;
+            } catch (error) {
+                clearTimeout(id);
+                if (error.name === 'AbortError') throw new Error('Request Timeout');
+                throw error;
+            }
+        }
+
+        async function apiCall(endpoint, method = 'GET', body = null) {
+            const options = { method: method, headers: { 'Content-Type': 'application/json' }, timeout: 12000 };
+            if (jwtToken) options.headers['Authorization'] = `Bearer ${jwtToken}`;
+            if (body) options.body = JSON.stringify(body);
+            const response = await fetchWithTimeout(API_URL + endpoint, options);
+            if (response.status === 401) { logoutSystem(); throw new Error("Unauthorized"); }
+            return response;
+        }
+
+        async function loginSystem() {
+            const user = document.getElementById('sys-user').value;
+            const pass = document.getElementById('sys-pass').value;
+            try {
+                const response = await fetch(`${API_URL}/login`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username: user, password: pass })
+                });
+                const data = await response.json();
+                
+                if (response.ok) {
+                    jwtToken = data.token;
+                    const overlay = document.getElementById('overlay');
+                    overlay.style.opacity = '0';
+                    setTimeout(() => overlay.classList.add('hidden'), 500);
+                    
+                    document.getElementById('dashboard-wrapper').classList.remove('opacity-30', 'pointer-events-none');
+                    Toast.fire({ icon: 'success', title: 'Gateway Access Granted' });
+                    
+                    connectWebSocket();
+                    
+                    setTimeout(() => {
+                        startGlobalTimers(); 
+                        loadScans(1);
+                    }, 500);
+                    
+                } else {
+                    Swal.fire({ title: 'Access Denied', text: escapeHTML(data.error), icon: 'error', background: '#0f172a', color: '#fff' });
+                }
+            } catch (error) {
+                console.error("[Pre-Auth Error]:", error);
+                Swal.fire({ title: 'Gateway Unreachable', text: 'Cannot establish connection to Core API (:8088)', icon: 'error', background: '#0f172a', color: '#fff' });
+            }
+        }
+        // Thêm biến đếm số lần thử lại (Ngay dưới dòng let wsReconnectTimer = null;)
+        let wsReconnectAttempts = 0;
+        const MAX_RECONNECT_ATTEMPTS = 5; // Giới hạn tối đa 5 lần
+        // 6. LUỒNG DỮ LIỆU WEBSOCKET
+function connectWebSocket() {
+            if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+            if (ws) { ws.onclose = null; ws.close(); }
+            if (!jwtToken) return;
+
+            ws = new WebSocket(`${WS_URL}?token=${jwtToken}`);
+            
+            ws.onopen = () => { 
+                wsReconnectAttempts = 0; // Reset bộ đếm khi kết nối thành công
+                const uiStatus = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5 animate-pulse shadow-[0_0_8px_rgba(16,185,129,0.8)]"></span> Engine Online';
+                document.getElementById('ws-status-header').innerHTML = uiStatus; 
+                document.getElementById('ws-status-sidebar').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-2 animate-pulse shadow-[0_0_5px_rgba(16,185,129,0.8)]"></span> ONLINE'; 
+            };
+            
+            ws.onmessage = (event) => {
+                wsQueue.push(JSON.parse(event.data));
+                if(!isQueueRunning) processWsQueue();
+            };
+            
+            ws.onclose = () => {
+                const uiStatus = '<span class="w-1.5 h-1.5 rounded-full bg-red-500 mr-1.5"></span> Engine Offline';
+                document.getElementById('ws-status-header').innerHTML = uiStatus;
+                document.getElementById('ws-status-sidebar').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-red-500 mr-2"></span> OFFLINE';
+                
+                if (jwtToken !== "") {
+                    wsReconnectAttempts++;
+                    if (wsReconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+                        console.warn("[Circuit Breaker] WebSocket failed too many times. Forcing termination.");
+                        // Tiêu diệt phiên làm việc ảo và ép hiện màn hình đăng nhập
+                        logoutSystem(); 
+                    } else {
+                        wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+                    }
+                }
+            };
+        }
+        function trimLogs() {
+            const container = document.getElementById('live-logs');
+            while (container.children.length > 300) { container.removeChild(container.lastChild); }
+        }
+
+        function processWsQueue() {
+            if (wsQueue.length === 0) { isQueueRunning = false; return; }
+            isQueueRunning = true;
+            
+            const batch = wsQueue.splice(0, 5); 
+            batch.forEach(event => {
+                const emptyState = document.getElementById('empty-state');
+                if (emptyState) emptyState.style.display = 'none';
+                
+                vulnCounter++;
+                document.getElementById('stat-vulns').innerText = vulnCounter;
+                
+                const sev = event.severity.toLowerCase();
+                let theme = { border: 'border-slate-700', text: 'text-slate-400', bg: 'bg-slate-850/50' };
+                if (sev === 'critical') theme = { border: 'border-red-900/60', text: 'text-red-400', bg: 'bg-red-950/20' };
+                else if (sev === 'high') theme = { border: 'border-orange-800/60', text: 'text-orange-400', bg: 'bg-orange-950/10' };
+                else if (sev === 'medium') theme = { border: 'border-yellow-700/60', text: 'text-yellow-400', bg: 'bg-yellow-950/10' };
+                else if (sev === 'low') theme = { border: 'border-blue-700/60', text: 'text-blue-400', bg: 'bg-blue-900/10' };
+                else if (sev === 'info') theme = { border: 'border-slate-700', text: 'text-slate-300', bg: 'bg-slate-800/30' };
+
+                const safeUrl = escapeHTML(event.url);
+                const safeType = escapeHTML(event.type.toUpperCase());
+                const safeMessage = escapeHTML(event.message);
+
+                let logHTML = '';
+                if (sev === 'low' || sev === 'info') {
+                    logHTML = `
+                    <div class="flex items-center gap-3 p-2 bg-slate-900/50 border-l-2 ${theme.border} mb-1.5 log-enter text-[10px] hover:bg-slate-800/80 transition-colors rounded-r-md border border-y-slate-800 border-r-slate-800">
+                        <span class="px-1.5 py-0.5 rounded font-bold uppercase ${theme.text} ${theme.bg}">${event.severity}</span>
+                        <span class="text-slate-300 font-bold truncate w-28 tracking-wide" title="${safeType}">${safeType}</span>
+                        <span class="text-slate-500 font-mono truncate flex-1 opacity-80">${safeUrl}</span>
+                    </div>`;
+                } else {
+                    logHTML = `
+                    <div class="border-l-4 ${theme.border} ${theme.bg} p-3.5 rounded-r-xl mb-2.5 log-enter shadow-sm border-y border-r border-slate-800 hover:bg-opacity-80 transition-all">
+                        <div class="flex justify-between items-start mb-2">
+                            <div class="flex items-center gap-2.5">
+                                <span class="px-2 py-0.5 rounded text-[9px] font-black uppercase border ${theme.border} ${theme.text} bg-slate-900/50 tracking-widest">${event.severity}</span>
+                                <span class="text-slate-200 font-bold text-xs tracking-wide truncate max-w-[280px]" title="${safeType}">${safeType}</span>
+                            </div>
+                            <span class="text-[9px] font-mono text-slate-500 opacity-70">${new Date(event.timestamp).toLocaleTimeString()}</span>
+                        </div>
+                        <div class="text-slate-400 text-[11px] mb-2.5 leading-relaxed">${safeMessage}</div>
+                        <div class="text-[9px] font-mono text-blue-400/70 truncate bg-[#060a13] p-2 rounded-md border border-slate-800" title="${safeUrl}">LOC: ${safeUrl}</div>
+                    </div>`;
+                }
+                document.getElementById('live-logs').insertAdjacentHTML('afterbegin', logHTML);
+                trimLogs();
+
+                if (chartData.hasOwnProperty(sev)) {
+                    chartData[sev]++;
+                    severityChart.data.datasets[0].data = [chartData.critical, chartData.high, chartData.medium, chartData.low, chartData.info];
+                    severityChart.update();
+                    document.getElementById('chart-total').innerText = vulnCounter;
+                }
+            });
+            setTimeout(processWsQueue, 100);
+        }
+
+        // 7. CHỈ HUY QUÉT & POLLING (Khôi phục Radar Animation ở giữa màn hình)
+        async function startScan() {
+            const targetUrl = document.getElementById('target-url').value;
+            const scanType = document.getElementById('scan-type').value;
+            const authProfile = document.getElementById('auth-profile').value;
+            let loginCfg = null;
+
+            if (authProfile === 'dvwa_admin') {
+                loginCfg = { url: "http://localhost:9090/login.php", username: "admin", password: "password" };
+            } else if (authProfile === 'custom') {
+                const curl = document.getElementById('login-url').value;
+                const cuser = document.getElementById('target-user').value;
+                const cpass = document.getElementById('target-pass').value;
+                
+                if (!curl.trim() || !cuser.trim() || !cpass.trim()) {
+                    Swal.fire({ title: 'Missing Parameter', text: 'Please provide Login URL, Username, and Password.', icon: 'warning', background: '#0f172a', color: '#fff' });
+                    return;
+                }
+                loginCfg = { url: curl, username: cuser, password: cpass };
+            }
+
+            const configObj = {
+                rps: parseInt(document.getElementById('cfg-rps').value) || 20,
+                ignore_robots: true, scan_type: scanType,
+                exclude_paths: document.getElementById('cfg-exclude').value.split(',').map(s=>s.trim()).filter(s=>s!==""),
+                safe_mode: document.getElementById('cfg-safemode').checked,
+                cookies: { "security": "low" }
+            };
+            if (loginCfg) configObj.login = loginCfg;
+
+            try {
+                const response = await apiCall('/scans', 'POST', { target_url: targetUrl, config: JSON.stringify(configObj) });
+                if (response.ok) {
+                    const resData = await response.json();
+                    activeScanId = resData.data.id;
+                    Toast.fire({ icon: 'info', title: 'Initiating Scanner...' });
+                    
+                    switchTab('live'); 
+                    document.getElementById('stat-worker').innerText = 'SCANNING';
+                    document.getElementById('stat-worker').className = 'text-xl font-black text-blue-400 animate-pulse uppercase tracking-widest leading-none mt-2';
+                    document.getElementById('live-logs').innerHTML = `
+                        <div class="absolute inset-0 flex flex-col items-center justify-center pointer-events-none" id="empty-state">
+                            <div class="radar-container mb-4"><div class="radar-dot">SCANNING</div></div>
+                            <p class="text-blue-400/70 text-[10px] font-mono animate-pulse mt-2 tracking-widest uppercase">Target locked. Awaiting payloads...</p>
+                        </div>`;
+                    
+                    vulnCounter = 0; lastVulnCountForTrend = 0;
+                    chartData = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+                    severityChart.data.datasets[0].data = [0,0,0,0,0]; severityChart.update();
+                    document.getElementById('chart-total').innerText = '0'; document.getElementById('stat-vulns').innerText = '0'; document.getElementById('stat-urls').innerText = '0';
+                    
+                    trendChart.data.labels = []; trendChart.data.datasets[0].data = []; trendChart.update();
+
+                    isFirstLoad = false;
+                    loadScans(1);
+                    startPolling(activeScanId);
+                } else {
+                    const errorData = await response.json();
+                    Swal.fire({ title: 'Engine Error', text: escapeHTML(errorData.error), icon: 'error', background: '#0f172a', color: '#fff' });
+                }
+            } catch (error) {
+                if (error.message !== "Unauthorized") Swal.fire({ title: 'API Timeout', text: 'Server took too long to respond.', icon: 'error', background: '#0f172a', color: '#fff' });
+            }
+        }
+
+        function startPolling(id) {
+            if (pollingInterval) clearInterval(pollingInterval);
+            pollFailCount = 0;
+            pollingInterval = setInterval(async () => {
+                try {
+                    const res = await apiCall(`/scans/${id}`);
+                    if (!res.ok) throw new Error("API Error");
+                    pollFailCount = 0; 
+                    const data = await res.json();
+                    
+                    document.getElementById('stat-urls').innerText = data.scan.total_urls_crawled;
+                    
+                    if (data.scan.status === 'in_progress') {
+                        document.getElementById('stat-worker').innerText = 'SCANNING';
+                        document.getElementById('stat-worker').className = 'text-xl font-black text-blue-400 animate-pulse uppercase tracking-widest leading-none mt-2';
+                        const empty = document.getElementById('empty-state');
+                        if (empty && empty.innerHTML.includes('System Ready')) {
+                            empty.innerHTML = `
+                                <div class="radar-container mb-4"><div class="radar-dot">SCANNING</div></div>
+                                <p class="text-blue-400/70 text-[10px] font-mono animate-pulse mt-2 tracking-widest uppercase">Resuming Monitoring...</p>
+                            `;
+                        }
+                    }
+
+                    if (data.scan.status === 'completed' || data.scan.status === 'failed') {
+                        clearInterval(pollingInterval);
+                        document.getElementById('stat-worker').innerText = data.scan.status.toUpperCase();
+                        document.getElementById('stat-worker').className = data.scan.status === 'completed' ? 'text-xl font-black text-emerald-400 uppercase tracking-widest leading-none mt-2' : 'text-xl font-black text-red-400 uppercase tracking-widest leading-none mt-2';
+                        
+                        const emptyState = document.getElementById('empty-state');
+                        if (emptyState) emptyState.innerHTML = `<div class="text-slate-500 text-[10px] font-bold uppercase tracking-widest">Session ${data.scan.status}</div>`;
+                        
+                        Toast.fire({ icon: data.scan.status==='completed'?'success':'error', title: `Scan ${data.scan.status}` });
+                        loadScans(currentPage);
+                    }
+                } catch(e) {
+                    pollFailCount++;
+                    if(pollFailCount >= 3) {
+                        clearInterval(pollingInterval);
+                        document.getElementById('stat-worker').innerText = 'CONN LOST';
+                        document.getElementById('stat-worker').className = 'text-xl font-black text-red-500 animate-pulse uppercase tracking-widest leading-none mt-2';
+                        const emptyState = document.getElementById('empty-state');
+                        if (emptyState) emptyState.innerHTML = `<div class="text-red-500/80 text-[10px] font-bold uppercase tracking-widest">Worker Communication Lost</div>`;
+                        Toast.fire({ icon: 'error', title: 'Lost connection to Scan Engine' });
+                    }
+                }
+            }, 3000);
+        }
+
+        // 8. LỊCH SỬ & BÁO CÁO
+        async function loadScans(page = 1) {
+            try {
+                const response = await apiCall(`/scans?page=${page}&limit=10`);
+                if (!response.ok) return;
+                const data = await response.json();
+                
+                renderScanTable(data.data);
+                currentPage = data.meta.current_page; totalPages = data.meta.total_pages;
+                document.getElementById('pagination-info').innerText = `Total: ${data.meta.total_records} scans (Page ${currentPage} of ${totalPages})`;
+                document.getElementById('btn-prev').disabled = currentPage <= 1;
+                document.getElementById('btn-next').disabled = currentPage >= totalPages || totalPages === 0;
+
+                if (data.data && data.data.length > 0) {
+                    const latestScan = data.data[0];
+                    if (isFirstLoad && page === 1) {
+                        isFirstLoad = false;
+                        document.getElementById('stat-urls').innerText = latestScan.total_urls_crawled;
+                        
+                        if (latestScan.status === 'in_progress') {
+                            activeScanId = latestScan.id;
+                            startPolling(activeScanId);
+                        } else {
+                            document.getElementById('stat-worker').innerText = latestScan.status.toUpperCase();
+                            document.getElementById('stat-worker').className = latestScan.status === 'completed' ? 'text-xl font-black text-emerald-400 uppercase tracking-widest leading-none mt-2' : 'text-xl font-black text-red-400 uppercase tracking-widest leading-none mt-2';
+                            const emptyState = document.getElementById('empty-state');
+                            if (emptyState) emptyState.innerHTML = `<div class="text-slate-500 text-[10px] font-bold uppercase tracking-widest">Session ${latestScan.status}</div>`;
+                        }
+
+                        try {
+                            const sumRes = await apiCall(`/scans/${latestScan.id}/summary`);
+                            if (sumRes.ok) {
+                                const sumData = await sumRes.json();
+                                const d = sumData.data;
+                                chartData = { critical: d.critical||0, high: d.high||0, medium: d.medium||0, low: d.low||0, info: d.info||0 };
+                                vulnCounter = d.total || 0;
+                                severityChart.data.datasets[0].data = [chartData.critical, chartData.high, chartData.medium, chartData.low, chartData.info];
+                                severityChart.update();
+                                document.getElementById('chart-total').innerText = vulnCounter;
+                                document.getElementById('stat-vulns').innerText = vulnCounter;
+                            }
+                        } catch (e) {}
+                    }
+                }
+            } catch (error) {}
+        }
+
+        function renderScanTable(scans) {
+            const tbody = document.getElementById('scan-history-body');
+            if (!scans || scans.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="6" class="text-center py-12 text-slate-500 italic text-[11px]">No intelligence data available.</td></tr>'; return;
+            }
+            tbody.innerHTML = scans.map(scan => {
+                let badge = '';
+                if (scan.status === 'completed') badge = '<span class="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded text-emerald-400 bg-emerald-500/10 border border-emerald-500/20">Completed</span>';
+                else if (scan.status === 'in_progress') badge = '<span class="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded text-blue-400 bg-blue-500/10 border border-blue-500/20 animate-pulse">Scanning</span>';
+                else if (scan.status === 'failed') badge = '<span class="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded text-red-400 bg-red-500/10 border border-red-500/20">Failed</span>';
+                else badge = '<span class="px-2 py-0.5 text-[9px] font-black uppercase tracking-wider rounded text-slate-400 bg-slate-800">Pending</span>';
+                
+                const safeUrl = escapeHTML(scan.target_url);
+                return `
+                    <tr class="hover:bg-slate-800/40 transition-colors border-b border-slate-800/50 last:border-0 group">
+                        <td class="px-4 py-3.5 font-mono text-[10px] text-slate-400 group-hover:text-blue-400 transition-colors">${scan.id.split('-')[0]}</td>
+                        <td class="px-4 py-3.5 text-[11px] truncate max-w-[150px] font-medium" title="${safeUrl}">${safeUrl}</td>
+                        <td class="px-4 py-3.5">${badge}</td>
+                        <td class="px-4 py-3.5 text-[11px] font-black ${scan.total_vulnerabilities > 0 ? 'text-red-400' : 'text-slate-600'}">${scan.total_vulnerabilities}</td>
+                        <td class="px-4 py-3.5 text-[10px] text-slate-500 font-mono">${new Date(scan.created_at).toLocaleString()}</td>
+                        <td class="px-4 py-3.5 text-right">
+                            <button onclick="viewScanDetail('${scan.id}')" class="text-[10px] font-bold text-blue-500 hover:text-blue-400 bg-blue-500/10 hover:bg-blue-500/20 px-3 py-1.5 rounded transition-all btn-press tracking-wide uppercase">Report</button>
+                        </td>
+                    </tr>`;
+            }).join('');
+        }
+        function changePage(delta) { const np = currentPage + delta; if (np >= 1 && np <= totalPages) loadScans(np); }
+
+        async function viewScanDetail(scanId) {
+            document.getElementById('modal-scan-id').innerText = '#' + scanId.split('-')[0];
+            document.getElementById('modal-backdrop').classList.remove('hidden');
+            setTimeout(() => document.getElementById('scan-detail-modal').classList.remove('translate-x-full'), 10);
+            
+            const contentDiv = document.getElementById('modal-content');
+            contentDiv.innerHTML = '<div class="flex justify-center items-center h-40"><div class="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-500"></div></div>';
+
+            try {
+                const response = await apiCall(`/scans/${scanId}`);
+                const data = await response.json();
+                if (response.ok) renderDetailContent(data.vulnerabilities);
+                else contentDiv.innerHTML = `<div class="text-red-400 text-xs font-mono p-4">${escapeHTML(data.error)}</div>`;
+            } catch (e) { contentDiv.innerHTML = '<div class="text-red-400 text-xs font-mono p-4">Core API Unreachable.</div>'; }
+        }
+
+        function closeScanDetail() {
+            document.getElementById('scan-detail-modal').classList.add('translate-x-full');
+            setTimeout(() => document.getElementById('modal-backdrop').classList.add('hidden'), 300);
+        }
+
+        function exportToPDF() {
+            const element = document.getElementById('modal-content');
+            const scanIdText = document.getElementById('modal-scan-id').innerText;
+            const opt = {
+                margin:       0.5,
+                filename:     `DAST_Intel_${scanIdText}.pdf`,
+                image:        { type: 'jpeg', quality: 0.98 },
+                html2canvas:  { scale: 2, useCORS: true, backgroundColor: '#0f172a' },
+                jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
+            };
+            Toast.fire({ icon: 'info', title: 'Generating PDF...' });
+            html2pdf().set(opt).from(element).save();
+        }
+
+        function renderDetailContent(groups) {
+            const contentDiv = document.getElementById('modal-content');
+            if (!groups || groups.length === 0) {
+                contentDiv.innerHTML = '<div class="text-center py-20 text-slate-500 italic text-[11px] tracking-wide">Hệ thống an toàn. Không tìm thấy lỗ hổng.</div>'; return;
+            }
+            contentDiv.innerHTML = '<div class="space-y-4">' + groups.map(group => {
+                const sev = group.severity.toLowerCase();
+                let bClass = 'border-slate-700/50';
+                if (sev === 'critical') bClass = 'border-red-900/40';
+                else if (sev === 'high') bClass = 'border-orange-800/40';
+                else if (sev === 'medium') bClass = 'border-yellow-700/40';
+                else if (sev === 'low') bClass = 'border-blue-900/40';
+                
+                const safeType = escapeHTML(group.type);
+                return `
+                    <div class="bg-slate-850/80 rounded-xl border ${bClass} overflow-hidden shadow-sm">
+                        <div class="px-4 py-3 bg-slate-900/50 flex justify-between items-center border-b border-slate-700/50">
+                            <div class="flex items-center gap-2.5">
+                                <span class="w-2 h-2 rounded-full ${sev === 'critical' ? 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.6)]' : (sev === 'high' ? 'bg-orange-500 shadow-[0_0_8px_rgba(249,115,22,0.6)]' : (sev === 'medium' ? 'bg-yellow-500 shadow-[0_0_8px_rgba(234,179,8,0.6)]' : (sev === 'low' ? 'bg-blue-500' : 'bg-slate-500')))}"></span>
+                                <h4 class="font-bold text-slate-200 text-xs uppercase tracking-widest">${safeType}</h4>
+                            </div>
+                            <span class="bg-[#0a0f18] text-slate-400 px-2.5 py-1 rounded text-[9px] font-bold border border-slate-700/50 uppercase tracking-wider">FOUND: ${group.count}</span>
+                        </div>
+                        <div class="p-0 divide-y divide-slate-800/50 max-h-[300px] overflow-y-auto custom-scrollbar">
+                            ${group.instances.map(ins => {
+                                const safeUrl = escapeHTML(ins.url);
+                                const safeParam = escapeHTML(ins.parameter);
+                                const safePayload = escapeHTML(ins.payload || 'N/A');
+                                return `
+                                <div class="p-4 hover:bg-slate-800/40 transition-colors border-b border-slate-800/30 last:border-0">
+                                    <div class="text-[10px] font-mono text-blue-400 break-all mb-2.5 flex items-start">
+                                        <svg class="w-3.5 h-3.5 mr-2 text-slate-500 flex-shrink-0 mt-0.5 opacity-70" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"></path></svg>
+                                        ${safeUrl}
+                                    </div>
+                                    <div class="ml-5.5 pl-5 border-l-2 border-slate-800/80">
+                                        <span class="text-[8px] uppercase font-bold text-slate-500 block mb-1.5 tracking-widest">Param: <span class="text-slate-300 font-mono ml-1">[${safeParam}]</span></span>
+                                        <div class="bg-[#060a13] p-2.5 rounded-md text-[10px] font-mono text-red-400/90 break-all border border-slate-800/80 leading-relaxed shadow-inner">${safePayload}</div>
+                                    </div>
+                                </div>`
+                            }).join('')}
+                        </div>
+                    </div>`;
+            }).join('') + '</div>';
+        }
+    </script>
+</body>
+</html>
