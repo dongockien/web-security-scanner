@@ -3,6 +3,8 @@
   "type": "xss-reflected",
   "cwe": "CWE-79",
   "severity": "high",
+  "encoders": ["url_encode"],
+  "anti_contexts": ["textarea", "title", "style", "xmp", "noscript", "iframe"],
   "fuzz_params": {
     "name": "guest",
     "q": "test",

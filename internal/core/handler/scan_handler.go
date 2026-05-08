@@ -14,10 +14,14 @@ import (
 
 type ScanHandler struct {
 	scanService service.ScanService
+	l           *zap.Logger
 }
 
-func NewScanHandler(scanService service.ScanService) *ScanHandler {
-	return &ScanHandler{scanService: scanService}
+func NewScanHandler(s service.ScanService) *ScanHandler {
+	return &ScanHandler{
+		scanService: s,
+		l:           logger.Named("api"),
+	}
 }
 
 type CreateScanRequest struct {
@@ -54,10 +58,12 @@ func (h *ScanHandler) CreateScan(c *gin.Context) {
 }
 
 type VulnInstance struct {
-	URL       string `json:"url"`
-	Parameter string `json:"parameter"`
-	Payload   string `json:"payload"`
-	Evidence  string `json:"evidence"`
+	URL        string  `json:"url"`
+	Parameter  string  `json:"parameter"`
+	Payload    string  `json:"payload"`
+	Evidence   string  `json:"evidence"`
+	Confidence float64 `json:"confidence"`
+	Context    string  `json:"context"`
 }
 
 type GroupedVuln struct {
@@ -71,21 +77,21 @@ func (h *ScanHandler) GetScan(c *gin.Context) {
 	id := c.Param("id")
 	userIDStr := c.GetString("user_id")
 
-	logger.Log.Info("API: Bắt đầu xử lý Request GetScan", zap.String("scan_id", id), zap.String("user_id", userIDStr))
+	h.l.Info("Bắt đầu xử lý Request GetScan", zap.String("scan_id", id), zap.String("user_id", userIDStr))
 
 	userID, parseErr := uuid.Parse(userIDStr)
 	if parseErr != nil {
-		logger.Log.Error("API: Lỗi parse userID từ token", zap.Error(parseErr), zap.String("user_id_str", userIDStr))
+		h.l.Error("Lỗi parse userID từ token", zap.Error(parseErr), zap.String("user_id_str", userIDStr))
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Dữ liệu xác thực không hợp lệ"})
 		return
 	}
 	scan, vulns, err := h.scanService.GetScanResult(c.Request.Context(), userID, id)
 	if err != nil {
-		logger.Log.Error("API: Lỗi từ Service khi lấy ScanResult", zap.Error(err), zap.String("scan_id", id))
+		h.l.Error("Lỗi từ Service khi lấy ScanResult", zap.Error(err), zap.String("scan_id", id))
 		c.JSON(http.StatusNotFound, gin.H{"error": "Không tìm thấy phiên quét hoặc ID không hợp lệ"})
 		return
 	}
-	logger.Log.Info("API: Nhận dữ liệu từ Service thành công", zap.Int("vulns_count_from_service", len(vulns)))
+	h.l.Info("Nhận dữ liệu từ Service thành công", zap.Int("vulns_count_from_service", len(vulns)))
 	groupedMap := make(map[string]*GroupedVuln)
 
 	for _, v := range vulns {
@@ -101,10 +107,12 @@ func (h *ScanHandler) GetScan(c *gin.Context) {
 		}
 		groupedMap[key].Count++
 		groupedMap[key].Instances = append(groupedMap[key].Instances, VulnInstance{
-			URL:       v.URL,
-			Parameter: v.Parameter,
-			Payload:   v.Payload,
-			Evidence:  v.Evidence,
+			URL:        v.URL,
+			Parameter:  v.Parameter,
+			Payload:    v.Payload,
+			Evidence:   v.Evidence,
+			Confidence: v.Confidence,
+			Context:    v.Context,
 		})
 	}
 
@@ -112,7 +120,7 @@ func (h *ScanHandler) GetScan(c *gin.Context) {
 	for _, group := range groupedMap {
 		groupedResult = append(groupedResult, *group)
 	}
-	logger.Log.Info("API: Hoàn tất gom nhóm dữ liệu trả về", zap.Int("grouped_categories", len(groupedResult)))
+	h.l.Info("Hoàn tất gom nhóm dữ liệu trả về", zap.Int("grouped_categories", len(groupedResult)))
 	c.JSON(http.StatusOK, gin.H{
 		"message":         "Thành công",
 		"scan":            scan,
@@ -122,13 +130,15 @@ func (h *ScanHandler) GetScan(c *gin.Context) {
 func (h *ScanHandler) GetScans(c *gin.Context) {
 	pageStr := c.DefaultQuery("page", "1")
 	limitStr := c.DefaultQuery("limit", "10")
+	search := c.Query("search")
+	statusFilter := c.DefaultQuery("status", "all")
 
 	page, _ := strconv.Atoi(pageStr)
 	limit, _ := strconv.Atoi(limitStr)
 
 	userIDStr := c.GetString("user_id")
 	userID, _ := uuid.Parse(userIDStr)
-	scans, total, err := h.scanService.GetScans(c.Request.Context(), userID, page, limit)
+	scans, total, err := h.scanService.GetScans(c.Request.Context(), userID, page, limit, search, statusFilter)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Không thể lấy danh sách phiên quét"})
 		return
@@ -162,5 +172,59 @@ func (h *ScanHandler) GetScanSummary(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"message": "Thành công",
 		"data":    summary,
+	})
+}
+
+func (h *ScanHandler) CancelScan(c *gin.Context) {
+	scanID := c.Param("id")
+	userIDStr := c.GetString("user_id")
+	userID, err := uuid.Parse(userIDStr)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Lỗi xác thực người dùng"})
+		return
+	}
+
+	h.l.Info("Bắt đầu xử lý Request Hủy Scan", zap.String("scan_id", scanID))
+
+	err = h.scanService.CancelScan(c.Request.Context(), userID, scanID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "Đã gửi tín hiệu Terminate tới toàn bộ cluster. Phiên quét sẽ dừng lại ngay lập tức.",
+	})
+}
+
+func (h *ScanHandler) PauseScan(c *gin.Context) {
+	scanID := c.Param("id")
+	userIDStr := c.GetString("user_id")
+	userID, _ := uuid.Parse(userIDStr)
+
+	err := h.scanService.PauseScan(c.Request.Context(), userID, scanID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "Đã gửi tín hiệu PAUSE. Worker sẽ tạm nghỉ sau khi hoàn tất các tác vụ dở dang.",
+	})
+}
+
+func (h *ScanHandler) ResumeScan(c *gin.Context) {
+	scanID := c.Param("id")
+	userIDStr := c.GetString("user_id")
+	userID, _ := uuid.Parse(userIDStr)
+
+	err := h.scanService.ResumeScan(c.Request.Context(), userID, scanID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "Đã gửi tín hiệu RESUME. Phiên quét đang được tái khởi động từ Checkpoint gần nhất.",
 	})
 }

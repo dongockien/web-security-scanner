@@ -13,6 +13,8 @@ const (
 	StatusInProgress ScanStatus = "in_progress"
 	StatusCompleted  ScanStatus = "completed"
 	StatusFailed     ScanStatus = "failed"
+	StatusAborted    ScanStatus = "aborted"
+	StatusPaused     ScanStatus = "paused"
 )
 
 

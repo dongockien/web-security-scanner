@@ -54,9 +54,12 @@ CREATE INDEX IF NOT EXISTS idx_vulns_type ON vulnerabilities(type);
 CREATE INDEX IF NOT EXISTS idx_vulns_severity ON vulnerabilities (severity);
 
 -- 5. UNIQUE INDEX: Chống worker lưu trùng 1 lỗi nhiều lần tại cùng 1 vị trí
-CREATE UNIQUE INDEX IF NOT EXISTS idx_vulns_unique ON vulnerabilities (
+DROP INDEX IF EXISTS idx_vulns_unique;
+
+CREATE UNIQUE INDEX idx_vulns_unique ON vulnerabilities (
     scan_id,
     url,
     parameter,
-    payload
+    payload,
+    type
 );

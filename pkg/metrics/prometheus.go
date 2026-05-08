@@ -6,28 +6,38 @@ import (
 )
 
 var (
+	// 1. Metrics cho Scan & Crawler
 	TotalScansCreated = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "scanner_total_scans_created",
-		Help: "Tổng số phiên quét (Scan) đã được khởi tạo",
-	})
-
-	TotalVulnerabilitiesFound = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "scanner_vulnerabilities_found_total",
-		Help: "Tổng số lỗ hổng bảo mật được phát hiện (phân loại theo mức độ và loại)",
-	}, []string{"severity", "type"})
-
-	WorkerJobsProcessed = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "scanner_worker_jobs_processed_total",
-		Help: "Tổng số Endpoint đã được Worker Pool xử lý",
+		Help: "Tổng số phiên quét đã khởi tạo",
 	})
 
 	UrlsCrawledTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "scanner_urls_crawled_total",
-		Help: "Tổng số URL đã được Crawler bóc tách thành công",
+		Help: "Tổng số URL đã được Crawler thu thập",
 	})
 
-	VulnerabilitiesFoundTotal = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "scanner_saved_vulnerabilities_total",
-		Help: "Tổng số lỗ hổng bảo mật (Unique) đã được lưu vào Database",
+	WorkerJobsProcessed = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_worker_jobs_processed_total",
+		Help: "Tổng số công việc (Endpoints) đã được xử lý bởi Worker Pool",
 	})
+
+	// 2. Metrics cho Lỗ hổng (Vulnerabilities)
+	// Đếm TẤT CẢ mọi phát hiện từ Scanner (bao gồm cả các điểm trùng lặp trên nhiều URL)
+	VulnerabilitiesFindingsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_findings_total",
+		Help: "Tổng số phát hiện nghi vấn từ Scanner (Bao gồm cả trùng lặp)",
+	})
+
+	// Đếm số lỗ hổng DUY NHẤT đã vượt qua bộ lọc và lưu vào Database thành công
+	VulnerabilitiesSavedTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_saved_vulnerabilities_total",
+		Help: "Tổng số lỗ hổng duy nhất đã được lưu vào Database thành công",
+	})
+
+	// Phân loại lỗ hổng duy nhất theo mức độ nghiêm trọng để vẽ biểu đồ Donut/Pie
+	VulnerabilitiesTotalBySeverity = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "scanner_vulnerabilities_by_severity_total",
+		Help: "Phân loại lỗ hổng duy nhất theo Mức độ và Loại",
+	}, []string{"severity", "type"})
 )

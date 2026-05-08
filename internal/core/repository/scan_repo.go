@@ -16,8 +16,9 @@ type ScanRepository interface {
 	CreateWithTask(ctx context.Context, scan *domain.Scan, task func() error) error
 	GetByID(ctx context.Context, id string, userID string) (*domain.Scan, error) // THÊM userID
 	UpdateStatus(ctx context.Context, id string, status domain.ScanStatus) error
-	GetScans(ctx context.Context, userID string, limit int, offset int) ([]domain.Scan, int, error) // THÊM userID
+	GetScans(ctx context.Context, userID string, limit int, offset int, search string, status string) ([]domain.Scan, int, error) // THÊM search, status
 	UpdateScanSummary(ctx context.Context, id string, totalURLs int, totalVulns int) error
+	GetStatus(ctx context.Context, id string) (domain.ScanStatus, error)
 
 	CreateVulnerability(ctx context.Context, vuln *domain.Vulnerability) error
 	GetVulnerabilities(ctx context.Context, scanID string) ([]domain.Vulnerability, error)
@@ -82,6 +83,13 @@ func (r *scanRepository) UpdateStatus(ctx context.Context, id string, status dom
 	return err
 }
 
+func (r *scanRepository) GetStatus(ctx context.Context, id string) (domain.ScanStatus, error) {
+	var status domain.ScanStatus
+	query := `SELECT status FROM scans WHERE id = $1`
+	err := r.db.GetContext(ctx, &status, query, id)
+	return status, err
+}
+
 func (r *scanRepository) UpdateScanSummary(ctx context.Context, id string, totalURLs int, totalVulns int) error {
 	query := `
 		UPDATE scans 
@@ -93,15 +101,17 @@ func (r *scanRepository) UpdateScanSummary(ctx context.Context, id string, total
 }
 func (r *scanRepository) CreateVulnerability(ctx context.Context, vuln *domain.Vulnerability) error {
 	query := `
-		INSERT INTO vulnerabilities (id, scan_id, type, cwe, severity, url, parameter, payload, evidence, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO vulnerabilities (id, scan_id, type, cwe, severity, confidence, context, url, parameter, payload, evidence, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 	`
 	_, err := r.db.ExecContext(ctx, query,
 		vuln.ID,
 		vuln.ScanID,
 		vuln.Type,
-		vuln.CWE, // Bổ sung tham số thứ 4: CWE
+		vuln.CWE,
 		vuln.Severity,
+		vuln.Confidence, // MỚI
+		vuln.Context,    // MỚI
 		vuln.URL,
 		vuln.Parameter,
 		vuln.Payload,
@@ -132,21 +142,43 @@ func (r *scanRepository) GetVulnerabilities(ctx context.Context, scanID string) 
 	}
 	return vulns, err
 }
-func (r *scanRepository) GetScans(ctx context.Context, userID string, limit int, offset int) ([]domain.Scan, int, error) {
+func (r *scanRepository) GetScans(ctx context.Context, userID string, limit int, offset int, search string, status string) ([]domain.Scan, int, error) {
 	var scans []domain.Scan
 	var total int
 
-	countQuery := `SELECT COUNT(*) FROM scans WHERE user_id = $1`
-	err := r.db.GetContext(ctx, &total, countQuery, userID)
+	// 1. Xây dựng điều kiện WHERE với dấu '?'
+	where := "WHERE user_id = ?"
+	args := []interface{}{userID}
+
+	if search != "" {
+		where += " AND (target_url ILIKE ? OR id::text ILIKE ?)"
+		pattern := "%" + search + "%"
+		args = append(args, pattern, pattern)
+	}
+
+	if status != "" && status != "all" {
+		where += " AND status = ?"
+		args = append(args, status)
+	}
+
+	// 2. Tính TOTAL (Sử dụng Rebind để chuyển '?' thành '$n')
+	countQuery := r.db.Rebind("SELECT COUNT(*) FROM scans " + where)
+	err := r.db.GetContext(ctx, &total, countQuery, args...)
 	if err != nil {
+		logger.Log.Error("Repo: Lỗi Count Scans", zap.Error(err), zap.String("query", countQuery))
 		return nil, 0, err
 	}
 
-	query := `SELECT * FROM scans WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`
-	err = r.db.SelectContext(ctx, &scans, query, userID, limit, offset)
+	// 3. Lấy DATA (Sử dụng Rebind cho LIMIT và OFFSET)
+	dataQuery := r.db.Rebind("SELECT * FROM scans " + where + " ORDER BY created_at DESC LIMIT ? OFFSET ?")
+	dataArgs := append(args, limit, offset)
+
+	err = r.db.SelectContext(ctx, &scans, dataQuery, dataArgs...)
 	if err != nil {
+		logger.Log.Error("Repo: Lỗi Select Scans", zap.Error(err), zap.String("query", dataQuery))
 		return nil, 0, err
 	}
+
 	return scans, total, nil
 }
 func (r *scanRepository) GetScanSummaryReport(ctx context.Context, scanID string) (*domain.ScanSeveritySummary, error) {

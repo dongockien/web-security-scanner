@@ -1,21 +1,33 @@
 {
-  "name": "Information Disclosure",
+  "name": "Information Disclosure & Path Traversal",
   "type": "info-leak",
   "cwe": "CWE-200",
   "severity": "info",
+  "encoders": ["url_encode"],
   "fuzz_params": {
     "page": "index"
   },
   "payloads": [
     "'",
     "../",
-    "../../../../etc/passwd"
+    "../../etc/passwd",
+    "C:\\Windows\\win.ini",
+    "/proc/self/environ",
+    ".git/config",
+    ".env"
   ],
   "signatures": [
     "Index of /",
     "phpinfo()",
-    "Server: Apache",
-    "X-Powered-By: PHP",
-    "root:x:0:0"
+    "root:x:0:0",
+    "DB_PASSWORD",
+    "AWS_ACCESS_KEY_ID",
+    "Set-Cookie: PHPSESSID",
+    "Warning: include(",
+    "Warning: require_once(",
+    "for 16-bit app support",
+    "[extensions]",
+    "GITHUB_TOKEN",
+    "Firebase"
   ]
 }

@@ -30,33 +30,17 @@ func main() {
 		fmt.Printf("Cannot load config: %v\n", err)
 		return
 	}
-	// Khởi tạo Global Connection Pool cho toàn bộ HTTP Client trong App
-	// Tái sử dụng kết nối TCP (Keep-Alive) và kiểm soát luồng động từ Config
-	defaultTransport := http.DefaultTransport.(*http.Transport).Clone()
+	logger.InitLogger()
+	l := logger.Named("worker")
 
-	// Lấy số liệu từ cấu hình (Nếu quên set thì fallback về 20)
-	maxConns := cfg.MaxConnsPerHost
-	if maxConns <= 0 {
-		maxConns = 20
-	}
+	l.Info("Starting Scan Worker Service...")
 
-	defaultTransport.MaxConnsPerHost = maxConns
-	defaultTransport.MaxIdleConns = 100
-	defaultTransport.MaxIdleConnsPerHost = 100
+	// Nạp User Agents
+	util.LoadUserAgents("configs/user_agents.txt")
 
-	http.DefaultTransport = defaultTransport
-
-	logger.InitLogger(cfg.ServerMode)
-	defer logger.Log.Sync()
-	logger.Log.Info("Starting Scan Worker Service...")
-
-	if err := util.LoadUserAgents("configs/user_agents.txt"); err != nil {
-		// Báo lỗi nhẹ (Warn) nhưng vẫn cho chạy tiếp vì đã có Fallback an toàn
-		logger.Log.Warn("Không tìm thấy file user_agents.txt, sẽ dùng UA mặc định", zap.Error(err))
-	}
 	db, err := postgres.NewDB(cfg)
 	if err != nil {
-		logger.Log.Fatal("Failed to connect to PostgreSQL", zap.Error(err))
+		l.Fatal("Failed to connect to PostgreSQL", zap.Error(err))
 	}
 	defer db.Close()
 	// Áp dụng cấu hình này làm mặc định cho toàn bộ ứng dụng
@@ -77,7 +61,7 @@ func main() {
 	// 1. Khởi tạo Repository
 	scanRepo := repository.NewScanRepository(db)
 
-	scanEngine := engine.NewScanEngine(scanRepo, producer)
+	scanEngine := engine.NewScanEngine(scanRepo, producer, cfg)
 	// thêm biến producer vào cho Handler sử dụng
 	scanWorkerHandler := worker.NewScanConsumerHandler(scanEngine, producer)
 
@@ -92,6 +76,9 @@ func main() {
 
 	sigterm := make(chan os.Signal, 1)
 	signal.Notify(sigterm, syscall.SIGINT, syscall.SIGTERM)
+
+	// Khởi chạy Goroutine lắng nghe tín hiệu Control từ Redis
+	go worker.StartControlSubscriber(ctx)
 
 	go func() {
 		logger.Log.Info("Worker is listening to kafka topic 'scan-jobs'...")
@@ -111,6 +98,13 @@ func main() {
 
 	logger.Log.Info("⚠️ Nhận tín hiệu tắt máy. Đang thực hiện Graceful Shutdown (Chờ tối đa 30s)...")
 	cancel() // 1. Hủy context để Consumer ngừng nhận thêm Job mới
+
+	// [FIX LỖI Ctrl+C TREO]: Phải Hủy toàn bộ các phiên quét đang chạy để Engine lập tức dừng lại
+	worker.ActiveScans.Range(func(key, value interface{}) bool {
+		cancelFn := value.(context.CancelFunc)
+		cancelFn()
+		return true
+	})
 
 	// 2. Tạo một channel báo hiệu khi Pool đã dọn dẹp xong
 	done := make(chan struct{})

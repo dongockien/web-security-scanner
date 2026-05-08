@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dongockien/web-security-scanner/internal/core/domain"
+	"github.com/dongockien/web-security-scanner/pkg/httpclient"
 	"github.com/dongockien/web-security-scanner/pkg/logger"
 	"github.com/dongockien/web-security-scanner/pkg/metrics"
 	myredis "github.com/dongockien/web-security-scanner/pkg/redis"
@@ -34,7 +35,7 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 	var mu sync.Mutex
 
 	var urlCount int32
-	const maxURLs = 500
+	const maxURLs = 1000
 	parsedURL, err := url.Parse(targetURL)
 	if err != nil {
 		return nil, err
@@ -43,10 +44,16 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 	hostWithPort := parsedURL.Host
 	hostWithoutPort := parsedURL.Hostname()
 
+	// [FIX] Thêm biến thể www. vào danh sách domain được phép để không bị ngắt khi trang redirect
+	allowedDomains := []string{hostWithPort, hostWithoutPort}
+	if !strings.HasPrefix(hostWithoutPort, "www.") {
+		allowedDomains = append(allowedDomains, "www."+hostWithoutPort)
+	}
+
 	c := colly.NewCollector(
 		colly.MaxDepth(maxDepth),
 		colly.Async(true),
-		colly.AllowedDomains(hostWithPort, hostWithoutPort),
+		colly.AllowedDomains(allowedDomains...),
 	)
 
 	// Áp dụng công tắc VIP (Xóa bỏ dòng gán = false vô lý)
@@ -55,11 +62,12 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 	extensions.RandomUserAgent(c)
 
 	c.SetRequestTimeout(60 * time.Second)
+	c.WithTransport(httpclient.GlobalClient.Transport)
 
 	c.Limit(&colly.LimitRule{
 		DomainGlob:  "*",
-		Parallelism: 5,
-		RandomDelay: 1 * time.Second,
+		Parallelism: 10,
+		RandomDelay: 500 * time.Millisecond,
 	})
 
 	if len(excludePaths) > 0 {
@@ -77,8 +85,27 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 		logger.Log.Warn("Crawler gặp trở ngại", zap.String("url", r.Request.URL.String()), zap.Error(err))
 	})
 
+	allCookies := make(map[string]string)
+	for k, v := range cookies {
+		allCookies[k] = v
+	}
+
 	c.OnResponse(func(r *colly.Response) {
 		logger.Log.Info("Crawler tải trang", zap.String("url", r.Request.URL.String()), zap.Int("status", r.StatusCode))
+		
+		// [ENTERPRISE FEATURE]: Thu thập Cookie từ Server để Fuzzer có thể tấn công sau này
+		setCookies := r.Headers.Get("Set-Cookie")
+		if setCookies != "" {
+			parts := strings.Split(setCookies, ";")
+			if len(parts) > 0 {
+				kv := strings.SplitN(parts[0], "=", 2)
+				if len(kv) == 2 {
+					mu.Lock()
+					allCookies[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
+					mu.Unlock()
+				}
+			}
+		}
 	})
 
 	// BỘ LỌC 1: Ngăn Colly tải lại cùng một URL và chặn vòng lặp vô tận
@@ -120,22 +147,32 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 		added, err := myredis.Client.SAdd(ctx, redisKey, hash).Result()
 		if err == nil && added > 0 {
 			mu.Lock()
+			// [ENTERPRISE]: Gán bản sao Cookies hiện tại cho Endpoint
+			ep.Cookies = make(map[string]string)
+			for k, v := range allCookies {
+				ep.Cookies[k] = v
+			}
 			endpoints = append(endpoints, ep)
 			mu.Unlock()
 			myredis.Client.Expire(ctx, redisKey, 24*time.Hour)
-			logger.Log.Debug("Phát hiện bề mặt tấn công mới", zap.String("url", ep.URL), zap.String("method", ep.Method), zap.Int("params_count", len(ep.Params)))
+			logger.Named("crawler").Debug("Phát hiện bề mặt tấn công mới", zap.String("url", ep.URL), zap.String("method", ep.Method), zap.Int("params_count", len(ep.Params)), zap.Int("cookies_count", len(ep.Cookies)))
 		}
 	}
 
 	if parsedURL.RawQuery != "" {
 		var seedParams []string
-		for key := range parsedURL.Query() {
+		seedParamData := make(map[string]string)
+		for key, values := range parsedURL.Query() {
 			seedParams = append(seedParams, key)
+			if len(values) > 0 {
+				seedParamData[key] = values[0]
+			}
 		}
 		addEndpoint(domain.Endpoint{
 			URL:           targetURL,
 			Method:        "GET",
 			Params:        seedParams,
+			ParamData:     seedParamData,
 			ContentType:   "",
 			PayloadFormat: domain.FormatQuery,
 			IsMutating:    false,
@@ -156,16 +193,26 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 		} else {
 			absoluteURL = e.Request.AbsoluteURL(action)
 		}
+		
+		// Clean trailing slashes to avoid // issues
+		absoluteURL = strings.TrimSuffix(absoluteURL, "/")
 
 		if absoluteURL == "" {
 			return
 		}
 
 		var params []string
+		paramData := make(map[string]string)
 		e.ForEach("input, textarea, select", func(_ int, el *colly.HTMLElement) {
 			name := el.Attr("name")
 			if name != "" {
 				params = append(params, name)
+				// Lấy giá trị mặc định (vd: value="admin", hoặc nội dung textarea)
+				val := el.Attr("value")
+				if el.Name == "textarea" {
+					val = el.Text
+				}
+				paramData[name] = val
 			}
 		})
 
@@ -182,6 +229,7 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 			URL:           absoluteURL,
 			Method:        method,
 			Params:        params,
+			ParamData:     paramData,
 			ContentType:   contentType,
 			PayloadFormat: payloadFormat,
 			IsMutating:    method != "GET",

@@ -21,8 +21,9 @@ type Config struct {
 
 	KafkaBrokers    string `mapstructure:"KAFKA_BROKERS"`
 	JWTSecret       string `mapstructure:"JWT_SECRET"`
-	WorkerPoolSize  int    `mapstructure:"WORKER_POOL_SIZE"`
-	MaxConnsPerHost int    `mapstructure:"MAX_CONNS_PER_HOST"`
+	WorkerPoolSize     int    `mapstructure:"WORKER_POOL_SIZE"`
+	MaxConnsPerHost    int    `mapstructure:"MAX_CONNS_PER_HOST"`
+	DeduplicateHeaders bool   `mapstructure:"DEDUPLICATE_HEADERS"`
 }
 
 func LoadConfig(path string) (*Config, error) {

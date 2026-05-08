@@ -30,10 +30,10 @@ func main() {
 	}
 
 	// 2. Init logger
-	logger.InitLogger(cfg.ServerMode)
-	defer logger.Log.Sync()
+	logger.InitLogger()
+	l := logger.Named("api")
 
-	logger.Log.Info("Starting Web Security Scanner API...",
+	l.Info("Starting Web Security Scanner API...",
 		zap.String("port", cfg.ServerPort),
 		zap.String("mode", cfg.ServerMode),
 	)
@@ -41,23 +41,23 @@ func main() {
 	// 3. Connect PostgreSQL
 	db, err := postgres.NewDB(cfg)
 	if err != nil {
-		logger.Log.Fatal("Failed to connect to PostgreSQL", zap.Error(err))
+		l.Fatal("Failed to connect to PostgreSQL", zap.Error(err))
 	}
 	defer db.Close()
-	logger.Log.Info("Successfully connected to PostgreSQL connection pool!")
+	l.Info("Successfully connected to PostgreSQL connection pool!")
 
 	if err := redis.InitRedis(cfg); err != nil {
-		logger.Log.Fatal("Failed to connect to Redis for API", zap.Error(err))
+		l.Fatal("Failed to connect to Redis for API", zap.Error(err))
 	}
 	defer redis.Close()
 
 	// 4. Connect Kafka Producer
 	producer, err := kafka.NewProducer([]string{cfg.KafkaBrokers})
 	if err != nil {
-		logger.Log.Fatal("Failed to init Kafka Producer", zap.Error(err))
+		l.Fatal("Failed to init Kafka Producer", zap.Error(err))
 	}
 	defer producer.Close()
-	logger.Log.Info("Successfully connected to Kafka!")
+	l.Info("Successfully connected to Kafka!")
 
 	// 5. Setup Clean Architecture layers
 	scanRepo := repository.NewScanRepository(db)
@@ -115,6 +115,9 @@ func main() {
 			scans.GET("/:id", scanHandler.GetScan)
 			scans.GET("", scanHandler.GetScans)
 			scans.GET("/:id/summary", scanHandler.GetScanSummary)
+			scans.POST("/:id/cancel", scanHandler.CancelScan)
+			scans.POST("/:id/pause", scanHandler.PauseScan)
+			scans.POST("/:id/resume", scanHandler.ResumeScan)
 		}
 	}
 	// CỔNG WEBSOCKET BẢO MẬT (Chỉ cho phép kết nối khi có Token hợp lệ)

@@ -2,7 +2,7 @@ package websocket
 
 import (
 	"net/http"
-	"sync"
+	"time"
 
 	"github.com/dongockien/web-security-scanner/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -16,53 +16,88 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-type Hub struct {
-	clients    map[*websocket.Conn]bool
-	broadcast  chan []byte
-	register   chan *websocket.Conn
-	unregister chan *websocket.Conn
-	mu         sync.Mutex
+type Client struct {
+	hub  *Hub
+	conn *websocket.Conn
+	send chan []byte
 }
 
-// KHÔI PHỤC ĐOẠN BỊ THIẾU: Khởi tạo biến GlobalHub
+// writePump chuyên nhiệm vụ đẩy dữ liệu vào mạng (Non-blocking)
+func (c *Client) writePump() {
+	defer func() {
+		c.conn.Close()
+	}()
+	for {
+		select {
+		case message, ok := <-c.send:
+			if !ok {
+				// The hub closed the channel.
+				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				return
+			}
+
+			c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			err := c.conn.WriteMessage(websocket.TextMessage, message)
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+// readPump giữ kết nối sống và bắt sự kiện ngắt kết nối
+func (c *Client) readPump() {
+	defer func() {
+		c.hub.unregister <- c
+		c.conn.Close()
+	}()
+	for {
+		_, _, err := c.conn.ReadMessage()
+		if err != nil {
+			break
+		}
+	}
+}
+
+type Hub struct {
+	clients    map[*Client]bool
+	broadcast  chan []byte
+	register   chan *Client
+	unregister chan *Client
+}
+
 var GlobalHub = &Hub{
-	broadcast:  make(chan []byte),
-	register:   make(chan *websocket.Conn),
-	unregister: make(chan *websocket.Conn),
-	clients:    make(map[*websocket.Conn]bool),
+	broadcast:  make(chan []byte, 256), // Buffered broadcast chống dội
+	register:   make(chan *Client),
+	unregister: make(chan *Client),
+	clients:    make(map[*Client]bool),
 }
 
 func (h *Hub) Run() {
 	for {
 		select {
 		case client := <-h.register:
-			h.mu.Lock()
 			h.clients[client] = true
-			h.mu.Unlock() // FIX: Mở khóa đúng cách thay vì Lock 2 lần
-			logger.Log.Info("WebSocket: Client mới đã kết nối")
+			logger.Log.Info("WebSocket: Client mới đã kết nối (Channel-per-client model)")
 		case client := <-h.unregister:
-			h.mu.Lock()
 			if _, ok := h.clients[client]; ok {
 				delete(h.clients, client)
-				client.Close()
+				close(client.send)
 				logger.Log.Info("WebSocket: Client đã ngắt kết nối")
 			}
-			h.mu.Unlock()
 		case message := <-h.broadcast:
-			h.mu.Lock()
 			for client := range h.clients {
-				err := client.WriteMessage(websocket.TextMessage, message)
-				if err != nil {
-					client.Close()
+				select {
+				case client.send <- message:
+				default:
+					// NẾU client bị chậm (channel đầy) -> Kick ra ngay để bảo vệ Hub
+					close(client.send)
 					delete(h.clients, client)
 				}
 			}
-			h.mu.Unlock()
 		}
 	}
 }
-
-// TÌM HÀM ServeWS TRONG hub.go VÀ SỬA LẠI THÀNH THẾ NÀY:
 
 func ServeWS(c *gin.Context) {
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
@@ -71,23 +106,14 @@ func ServeWS(c *gin.Context) {
 		return
 	}
 
-	// Đăng ký client vào Hub
-	GlobalHub.register <- conn
+	client := &Client{hub: GlobalHub, conn: conn, send: make(chan []byte, 256)}
+	client.hub.register <- client
 
-	// BẮT BUỘC: Giữ kết nối luôn mở bằng cách đọc tin nhắn (Dù client không gửi gì)
-	// Vòng lặp này sẽ block lại, không cho hàm ServeWS kết thúc
-	// Khi client đóng trình duyệt hoặc mất mạng, ReadMessage sẽ lỗi và vòng lặp thoát
-	defer func() {
-		GlobalHub.unregister <- conn
-	}()
-
-	for {
-		_, _, err := conn.ReadMessage()
-		if err != nil {
-			// Lỗi đọc (ví dụ: client disconnect), thoát vòng lặp để dọn dẹp
-			break
-		}
-	}
+	// Cực kỳ quan trọng: Mở riêng 1 luồng để chuyên đẩy message qua mạng (Non-blocking)
+	go client.writePump()
+	
+	// Khóa luồng chính của HTTP Request này để giữ connection sống
+	client.readPump()
 }
 
 func (h *Hub) Broadcast(message []byte) {

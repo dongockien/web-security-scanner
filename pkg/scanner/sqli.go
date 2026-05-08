@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,248 +22,651 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// customPayloadEncodeSQLi mã hóa chuẩn HTTP nhưng giữ nguyên vũ khí SQLi/XSS
-func customPayloadEncodeSQLi(payload string) string {
-	safe := url.QueryEscape(payload)
-	safe = strings.ReplaceAll(safe, "%27", "'")  // Nháy đơn
-	safe = strings.ReplaceAll(safe, "%22", "\"") // Nháy kép
-	safe = strings.ReplaceAll(safe, "%3C", "<")  // Mở thẻ HTML
-	safe = strings.ReplaceAll(safe, "%3E", ">")  // Đóng thẻ HTML
-	safe = strings.ReplaceAll(safe, "%3B", ";")  // Dấu chấm phẩy
-	safe = strings.ReplaceAll(safe, "%2D", "-")  // Dấu trừ
-	return safe
+type SQLiContext struct {
+	Type              string // "numeric", "string", "unknown"
+	Database          string // "mysql", "postgresql", "sqlite", "mssql", "oracle", "unknown"
+	VulnerableByProbe bool
+	ProbeEvidence     string
 }
 
-func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, limiter *rate.Limiter) []domain.Vulnerability {
+// detectSQLiContext xác định kiểu dữ liệu của tham số và thực hiện Probe để phát hiện lỗi sớm
+func detectSQLiContext(ctx context.Context, client *http.Client, req *http.Request, limiter *rate.Limiter, signatures []string, val string) SQLiContext {
+	res := SQLiContext{Type: "string", Database: "unknown", VulnerableByProbe: false}
+
+	// 1. Xác định Numeric/String dựa trên giá trị gốc
+	isNumeric := true
+	if val == "" { isNumeric = false }
+	for _, c := range val {
+		if c < '0' || c > '9' {
+			isNumeric = false
+			break
+		}
+	}
+	if isNumeric {
+		res.Type = "numeric"
+	}
+
+	// 2. Thực hiện Probe request (Gửi kết hợp '" để tăng tỷ lệ kích hoạt lỗi)
+	resp, err := doRequestWithRetry(ctx, client, req, limiter)
+	if err == nil {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		bodyStr := strings.ToLower(string(bodyBytes))
+
+		for _, sig := range signatures {
+			if strings.Contains(bodyStr, strings.ToLower(sig)) {
+				res.VulnerableByProbe = true
+				res.ProbeEvidence = sig
+				
+				// Infer Database
+				lowerSig := strings.ToLower(sig)
+				if strings.Contains(lowerSig, "mysql") || strings.Contains(lowerSig, "mariadb") {
+					res.Database = "mysql"
+				} else if strings.Contains(lowerSig, "postgresql") {
+					res.Database = "postgresql"
+				} else if strings.Contains(lowerSig, "sqlite") {
+					res.Database = "sqlite"
+				} else if strings.Contains(lowerSig, "microsoft") || strings.Contains(lowerSig, "sql server") {
+					res.Database = "mssql"
+				} else if strings.Contains(lowerSig, "oracle") || strings.Contains(lowerSig, "ora-") {
+					res.Database = "oracle"
+				}
+				break
+			}
+		}
+	}
+
+	return res
+}
+
+// generateSmartSQLiPayloads tạo danh sách payload tối ưu nhất cho SQLi (Layer 2.3+)
+func generateSmartSQLiPayloads(sqliCtx SQLiContext, rawPayloads []string, maxCount int, encoders []string) []string {
+	var smart []string
+	
+	// [FEATURE] Apply Pipeline Encoders from Rule
+	processedPayloads := make([]string, len(rawPayloads))
+	for i, p := range rawPayloads {
+		processedPayloads[i] = ApplyEncoders(p, encoders)
+	}
+
+	// 1. Thêm các payloads "đặc sản" dựa trên Database đã detect
+	switch sqliCtx.Database {
+	case "mysql":
+		smart = append(smart, "' OR SLEEP(5)#", "1' OR SLEEP(5)#", "' OR 1=1--")
+	case "postgres":
+		smart = append(smart, "' OR pg_sleep(5)--", "1' OR pg_sleep(5)--", "'; SELECT pg_sleep(5)--")
+	case "mssql":
+		smart = append(smart, "' WAITFOR DELAY '0:0:5'--", "'; WAITFOR DELAY '0:0:5'--")
+	case "oracle":
+		smart = append(smart, "' AND 1=dbms_pipe.receive_message('RDS', 5)--", "dbms_pipe.receive_message('RDS', 5)", "ctxsys.drithsx.sn(1,1)")
+	default:
+		// Nếu chưa rõ DB, gửi các payload generic phổ biến
+		smart = append(smart, "' OR SLEEP(5)#", "' OR pg_sleep(5)--")
+	}
+
+	// 2. Tùy biến theo kiểu dữ liệu (Numeric vs String)
+	if sqliCtx.Type == "numeric" {
+		smart = append(smart, " AND 1=1", " AND 1=2", " OR 1=1")
+	} else {
+		smart = append(smart, "' OR '1'='1", "'' OR '1'='1", "' AND '1'='2")
+	}
+
+	// 3. Kết hợp logic maxCount (Capped at 20 to avoid overload)
+	limit := 4
+	if maxCount > 5 {
+		limit = maxCount
+		if limit > 20 { limit = 20 }
+	}
+
+	count := 0
+	for _, p := range processedPayloads {
+		if count >= limit { break }
+		
+		match := false
+		if sqliCtx.Type == "numeric" {
+			if !strings.Contains(p, "'") && !strings.Contains(p, "\"") { match = true }
+		} else {
+			if strings.Contains(p, "'") || strings.Contains(p, "\"") { match = true }
+		}
+
+		if match {
+			smart = append(smart, p)
+			count++
+		}
+	}
+	
+	return smart
+}
+
+// customPayloadEncodeSQLi mã hóa chuẩn HTTP nhưng vẫn đảm bảo tính tương thích cao (2-in-1)
+func customPayloadEncodeSQLi(payload string) string {
+	return url.QueryEscape(payload)
+}
+
+func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, strategy string, maxPayloads int, diffThreshold float64, limiter *rate.Limiter, l *zap.Logger) []domain.Vulnerability {
 	var vulns []domain.Vulnerability
-	var mu sync.Mutex // Khoá an toàn khi nhiều Goroutine cùng lúc phát hiện lỗi
+	var mu sync.Mutex
+	headerTargets := []string{"User-Agent", "Referer", "X-Forwarded-For", "X-Client-IP", "X-Real-IP"}
+
+	if l == nil {
+		l = logger.Log
+	}
 
 	u, err := url.Parse(ep.URL)
 	if err != nil {
 		return vulns
 	}
 
-	// 1. TẠO TẬP HỢP THAM SỐ (Hợp nhất từ đa nguồn)
-	fuzzTargets := url.Values{}
+	baseURL := u.Scheme + "://" + u.Host + u.Path
 
+	fuzzTargets := url.Values{}
+	// 1. Lấy tham số từ URL gốc
 	for k, v := range u.Query() {
 		fuzzTargets[k] = v
 	}
 
-	// BẢN VÁ ENTERPRISE: Heuristic Parameter Filtering (Chống tự hủy)
-	// Danh sách các từ khóa "cấm kỵ" không bao giờ được phép Fuzzing để bảo vệ trạng thái hệ thống
-	blacklistParams := []string{"password", "pass", "pwd", "token", "csrf", "email", "logout"}
-
-	for _, paramName := range ep.Params {
-		lowerParam := strings.ToLower(paramName)
-		isBlacklisted := false
-
-		// Kiểm tra xem tên tham số có chứa từ khóa cấm kỵ không
-		for _, b := range blacklistParams {
-			if strings.Contains(lowerParam, b) {
-				isBlacklisted = true
-				break
-			}
-		}
-
-		if isBlacklisted {
-			// logger.Log.Debug("Bỏ qua tham số nhạy cảm để bảo vệ hệ thống", zap.String("param", paramName))
-			continue // không truyền vào tham số
-		}
-
-		if _, exists := fuzzTargets[paramName]; !exists {
-			if lowerParam == "submit" {
-				fuzzTargets.Set(paramName, "Submit")
-			} else {
-				fuzzTargets.Set(paramName, "1")
+	// 2. Bổ sung tham số từ ParamData (bao gồm cả Form/POST params)
+	if ep.ParamData != nil {
+		for k, v := range ep.ParamData {
+			if _, exists := fuzzTargets[k]; !exists {
+				fuzzTargets.Set(k, v)
 			}
 		}
 	}
 
-	if len(fuzzTargets) == 0 && rule.FuzzParams != nil {
-		for k, v := range rule.FuzzParams {
-			fuzzTargets.Set(k, v)
-		}
+	// 4. Hợp nhất Cookies (Ưu tiên Cookies phát hiện từ Crawler)
+	allCookies := make(map[string]string)
+	for k, v := range cookies {
+		allCookies[k] = v
+	}
+	for k, v := range ep.Cookies {
+		allCookies[k] = v
 	}
 
-	// client := &http.Client{
-	// 	// Nâng Timeout lên 15s để đủ thời gian bắt Time-based SQLi
-	// 	Timeout: 15 * time.Second,
-	// 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-	// 		return http.ErrUseLastResponse
-	// 	},
-	// 	// Không Transport ở đây nữa, Golang sẽ tự lấy Global Transport đã cấu hình ở main.go
-	// }
 	client := httpclient.GlobalClient
-	var wg sync.WaitGroup
-	// SEMAPHORE: Giới hạn tối đa 10 luồng bắn payload cùng lúc cho Endpoint này
-	concurrencyLimit := 2
-	sem := make(chan struct{}, concurrencyLimit)
 
-	// 2. TIẾN HÀNH FUZZING TỪNG THAM SỐ BẰNG ĐA LUỒNG
+	// --- [PHASE 1: BASELINE MEASUREMENT] ---
+	var baselineBodyLen int
+	var baselineStatusCode int
+	var baselineDuration time.Duration
+
+	baseReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+	if baseReq != nil {
+		setupSQLiRequest(baseReq, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u)
+		
+		startBase := time.Now()
+		respB, errB := doRequestWithRetry(ctx, client, baseReq, limiter)
+		baselineDuration = time.Since(startBase)
+
+		if errB == nil && respB != nil {
+			baselineStatusCode = respB.StatusCode
+			bBytes, _ := io.ReadAll(respB.Body)
+			baselineBodyLen = len(bBytes)
+			respB.Body.Close()
+		} else {
+			l.Warn("SQLi Baseline FAILED", zap.String("url", baseURL), zap.Error(errB))
+		}
+	}
+
+	if baselineStatusCode != 200 {
+		l.Warn("SQLi skipping endpoint due to non-200 baseline", zap.String("url", baseURL), zap.Int("status", baselineStatusCode))
+		return vulns
+	}
+
+	l.Debug("SQLi Baseline Result", zap.String("url", baseURL), zap.Int("status", baselineStatusCode), zap.Int("len", baselineBodyLen), zap.Duration("duration", baselineDuration))
+
+	type bestVuln struct {
+		confidence float64
+		vuln       domain.Vulnerability
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 10)
+
+	// bestVulns dùng để lưu lỗ hổng "tốt nhất" (độ tin cậy cao nhất) cho mỗi insertion point
+	bestVulns := make(map[string]*bestVuln)
+
 	for paramName, paramValues := range fuzzTargets {
+		if ctx.Err() != nil {
+			goto WaitAndReturn
+		}
 		if len(paramValues) == 0 {
 			continue
 		}
-		originalValue := paramValues[0]
+		origVal := paramValues[0]
 
-		for _, payload := range rule.Payloads {
-			wg.Add(1)
+		// [LAYER 2.1: PROBE & CONTEXT DETECTION]
+		probeReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+		pValues := url.Values{}
+		for k, v := range fuzzTargets {
+			if k == paramName {
+				pValues.Set(k, "'\"") // Probe with both quotes
+			} else {
+				pValues.Set(k, v[0])
+			}
+		}
+		setupSQLiRequest(probeReq, ep.Method, pValues, ep.PayloadFormat, allCookies, u)
+		sqliCtx := detectSQLiContext(ctx, client, probeReq, limiter, rule.Signatures, origVal)
 
-			// Đẩy vào Goroutine (Bắn song song)
-			go func(pName, origVal, pLoad string) {
-				defer wg.Done()
-				sem <- struct{}{}        // Chiếm 1 slot luồng (Nếu đầy 10 thì đứng chờ)
-				defer func() { <-sem }() // Quét xong thì nhả slot ra cho luồng khác chạy
+		// [LAYER 2.1: SMART PAYLOAD GENERATION]
+		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, maxPayloads, rule.Encoders)
 
-				currentFuzz := url.Values{}
-				for k, v := range fuzzTargets {
-					currentFuzz[k] = v
+		for _, pLoad := range activePayloads {
+			if ctx.Err() != nil {
+				goto WaitAndReturn
+			}
+
+			// OPTIMIZATION: Nếu đã tìm thấy lỗ hổng tuyệt đối (1.0) cho tham số này, skip toàn bộ payload còn lại
+			mu.Lock()
+			if bv, exists := bestVulns[paramName]; exists && bv.confidence >= 1.0 {
+				mu.Unlock()
+				continue
+			}
+			mu.Unlock()
+
+			fuzzVariants := GenerateFuzzValues(origVal, pLoad, strategy)
+			for _, fVal := range fuzzVariants {
+				if ctx.Err() != nil {
+					goto WaitAndReturn
 				}
-
-				// Tiêm Payload
-				currentFuzz.Set(pName, origVal+pLoad)
-
-				// ENTERPRISE: NẠP ĐẠN TRONG VÒNG LẶP RETRY
-				var resp *http.Response
-				var doErr error
-				var duration time.Duration // KHAI BÁO BIẾN DURATION Ở ĐÂY ĐỂ TRÁNH LỖI UNDEFINED
-				maxRetries := 3
-
-				for attempt := 1; attempt <= maxRetries; attempt++ {
-					if limiter != nil {
-						_ = limiter.Wait(ctx)
+				wg.Add(1)
+				go func(pName, finalValue, payload string, pCtx SQLiContext) {
+					defer wg.Done()
+					select {
+					case <-ctx.Done():
+						return
+					case sem <- struct{}{}:
 					}
+					defer func() { <-sem }()
 
-					var req *http.Request
-					var reqErr error
-
-					if strings.ToUpper(ep.Method) == "POST" || strings.ToUpper(ep.Method) == "PUT" || strings.ToUpper(ep.Method) == "PATCH" {
-						if ep.PayloadFormat == domain.FormatJSON {
-							// 1.1: Bắn đạn JSON (Dành cho API RESTful)
-							jsonBodyMap := make(map[string]string)
-							for k, v := range currentFuzz {
-								if len(v) > 0 {
-									jsonBodyMap[k] = v[0]
-								}
-							}
-							jsonBytes, _ := json.Marshal(jsonBodyMap)
-							req, reqErr = http.NewRequestWithContext(ctx, ep.Method, ep.URL, bytes.NewReader(jsonBytes))
-							if reqErr == nil {
-								req.Header.Set("Content-Type", "application/json")
-							}
-
+					req, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+					currentFuzz := url.Values{}
+					for k, v := range fuzzTargets {
+						if k == pName {
+							currentFuzz.Set(k, finalValue)
 						} else {
-							// 1.2: Bắn đạn Form (Dành cho Web truyền thống)
-							var parts []string
-							for k, v := range currentFuzz {
-								for _, val := range v {
-									parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeSQLi(val))
-								}
-							}
-							rawBody := strings.Join(parts, "&")
-							req, reqErr = http.NewRequestWithContext(ctx, ep.Method, ep.URL, strings.NewReader(rawBody))
-							if reqErr == nil {
-								req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-							}
+							currentFuzz.Set(k, v[0])
 						}
-					} else {
-						// CHẾ ĐỘ 2: Bắn Payload qua Query String (GET/DELETE)
-						var parts []string
-						for k, v := range currentFuzz {
-							for _, val := range v {
-								parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeSQLi(val))
-							}
-						}
-						uCopy := *u
-						uCopy.RawQuery = strings.Join(parts, "&")
-						req, reqErr = http.NewRequestWithContext(ctx, ep.Method, uCopy.String(), nil)
 					}
+					setupSQLiRequest(req, ep.Method, currentFuzz, ep.PayloadFormat, allCookies, u)
 
-					if reqErr != nil {
+					start := time.Now()
+					resp, err := doRequestWithRetry(ctx, client, req, limiter)
+					duration := time.Since(start)
+
+					if err != nil {
 						return
 					}
 
-					// BỔ SUNG CÁC HEADER CHỐNG CHẶN
-					req.Header.Set("User-Agent", util.GetRandomUserAgent())
-					req.Header.Set("Referer", ep.URL)
-					req.Header.Set("Origin", u.Scheme+"://"+u.Host)
-					req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					bodyStr := string(bodyBytes)
 
-					for k, v := range cookies {
-						req.AddCookie(&http.Cookie{Name: k, Value: v})
-					}
+					isVuln := false
+					evidence := ""
+					confidence := 0.0
 
-					start := time.Now()
-					resp, doErr = client.Do(req)
-					duration = time.Since(start) // Ghi nhận duration ở đây
-
-					if doErr == nil {
-						break // Trúng đích thì thoát vòng lặp Retry
-					}
-
-					if attempt == maxRetries {
-						return // Xịt 3 lần thì bỏ cuộc
-					}
-					time.Sleep(2 * time.Second) // Server lag thì đợi 2 giây
-				}
-
-				bodyBytes, ioErr := io.ReadAll(resp.Body)
-				resp.Body.Close()
-				if ioErr != nil {
-					return
-				}
-
-				bodyString := string(bodyBytes)
-				isVulnerable := false
-				evidenceStr := ""
-
-				// LOGIC 1: Phát hiện Time-based SQLi (Độ trễ phản hồi > 1.5 giây - đã giảm từ 4.5s)
-				if duration > 1500*time.Millisecond && (strings.Contains(strings.ToUpper(pLoad), "SLEEP") || strings.Contains(strings.ToUpper(pLoad), "WAITFOR") || strings.Contains(strings.ToUpper(pLoad), "DELAY")) {
-					isVulnerable = true
-					evidenceStr = "Method: " + strings.ToUpper(ep.Method) + " | Time-based SQLi phát hiện (Độ trễ: " + duration.String() + ")"
-				}
-
-				// LOGIC 2: Phát hiện Error-based SQLi (Dựa trên Signature)
-				if !isVulnerable {
-					for _, signature := range rule.Signatures {
-						if strings.Contains(bodyString, signature) {
-							isVulnerable = true
-							evidenceStr = "Method: " + strings.ToUpper(ep.Method) + " | Dấu hiệu: " + signature
-							break
+					// 1. Probe-based or Error-based (High Confidence)
+					if pCtx.VulnerableByProbe && (strings.Contains(payload, "'") || strings.Contains(payload, "\"")) {
+						isVuln = true
+						confidence = 1.0
+						evidence = fmt.Sprintf("[Confidence: 1.00] SQL Probe matched Error: %s", pCtx.ProbeEvidence)
+					} else {
+						lowerBody := strings.ToLower(bodyStr)
+						for _, sig := range rule.Signatures {
+							if strings.Contains(lowerBody, strings.ToLower(sig)) {
+								isVuln = true
+								confidence = 1.0
+								evidence = fmt.Sprintf("[Confidence: 1.00] SQL Error: %s", sig)
+								break
+							}
 						}
 					}
-				}
 
-				if strings.Contains(ep.URL, "sqli") {
-					snippet := bodyString
-					if len(bodyString) > 200 {
-						snippet = bodyString[:200]
+					// 2. Time-based Blind (Medium-High Confidence)
+					if !isVuln && duration >= (baselineDuration + 5*time.Second) {
+						isVuln = true
+						confidence = 0.90
+						evidence = fmt.Sprintf("[Confidence: 0.90] Time-based SQLi (took %v, baseline %v)", duration, baselineDuration)
 					}
-					logger.Log.Debug("SQLi Fuzzer: Response từ DVWA", zap.String("payload", pLoad), zap.String("snippet", snippet))
-				}
 
-				// Nếu có lỗi, ghi vào mảng (Sử dụng Mutex để chống xung đột bộ nhớ)
-				if isVulnerable {
-					mu.Lock()
-					vulns = append(vulns, domain.Vulnerability{
-						ID:        uuid.New(),
-						ScanID:    scanID,
-						Type:      rule.Type,
-						CWE:       rule.CWE,
-						Severity:  rule.Severity,
-						URL:       ep.URL,
-						Parameter: pName,
-						Payload:   pLoad,
-						Evidence:  evidenceStr,
-						CreatedAt: time.Now(),
-					})
-					mu.Unlock()
-				}
-			}(paramName, originalValue, payload)
+					// 3. Differential Analysis (Medium Confidence)
+					if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 {
+						diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
+						// DYNAMIC THRESHOLD: Nếu body cực nhỏ, ta vẫn dùng tỉ lệ threshold nhưng tối thiểu 5 bytes hoặc 10%
+						minDelta := 10.0
+						if diffThreshold < 0.05 { minDelta = 5.0 }
+						
+						if diff > float64(baselineBodyLen)*diffThreshold || (baselineBodyLen < 200 && diff > minDelta) {
+							isVuln = true
+							confidence = 0.80
+							evidence = fmt.Sprintf("[Confidence: 0.80] Differential Anomaly Detected")
+						}
+					}
+
+					if isVuln {
+						mu.Lock()
+						existing, exists := bestVulns[pName]
+						if !exists || confidence > existing.confidence {
+							bestVulns[pName] = &bestVuln{
+								confidence: confidence,
+								vuln: domain.Vulnerability{
+									ID:        uuid.New(),
+									ScanID:    scanID,
+									Type:      "SQL Injection",
+									Severity:  rule.Severity,
+									Confidence: confidence,
+									Context:    sqliCtx.Database,
+									URL:       ep.URL,
+									Parameter: pName,
+									Payload:   payload,
+									Evidence:  evidence,
+									CreatedAt: time.Now(),
+								},
+							}
+							l.Info("⚠️ SQLi UPDATED/FOUND with best confidence", zap.String("param", pName), zap.Float64("conf", confidence))
+						}
+						mu.Unlock()
+					}
+				}(paramName, fVal, pLoad, sqliCtx)
+			}
 		}
 	}
 
-	wg.Wait() // Đứng chờ tất cả các luồng đạn bắn xong thì mới trả kết quả về cho Engine
+	// --- [PHASE 3: COOKIE FUZZING] ---
+	for cookieName, cookieValue := range allCookies {
+		if ctx.Err() != nil {
+			goto WaitAndReturn
+		}
+
+		probeReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+		fuzzCookies := make(map[string]string)
+		for k, v := range allCookies {
+			if k == cookieName {
+				fuzzCookies[k] = "'\""
+			} else {
+				fuzzCookies[k] = v
+			}
+		}
+		setupSQLiRequest(probeReq, ep.Method, fuzzTargets, ep.PayloadFormat, fuzzCookies, u)
+		sqliCtx := detectSQLiContext(ctx, client, probeReq, limiter, rule.Signatures, cookieValue)
+
+		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, maxPayloads, rule.Encoders)
+
+		for _, pLoad := range activePayloads {
+			if ctx.Err() != nil {
+				goto WaitAndReturn
+			}
+
+			mu.Lock()
+			if bv, exists := bestVulns[cookieName+"_cookie"]; exists && bv.confidence >= 1.0 {
+				mu.Unlock()
+				continue
+			}
+			mu.Unlock()
+
+			fuzzVariants := GenerateFuzzValues(cookieValue, pLoad, strategy)
+			for _, fVal := range fuzzVariants {
+				if ctx.Err() != nil {
+					goto WaitAndReturn
+				}
+				wg.Add(1)
+				go func(cName, finalValue, payload string, pCtx SQLiContext) {
+					defer wg.Done()
+					select {
+					case <-ctx.Done():
+						return
+					case sem <- struct{}{}:
+					}
+					defer func() { <-sem }()
+
+					req, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+					fuzzCookies := make(map[string]string)
+					for k, v := range allCookies {
+						fuzzCookies[k] = v
+					}
+					fuzzCookies[cName] = finalValue
+					setupSQLiRequest(req, ep.Method, fuzzTargets, ep.PayloadFormat, fuzzCookies, u)
+
+					startTime := time.Now()
+					resp, err := doRequestWithRetry(ctx, client, req, limiter)
+					if err != nil {
+						return
+					}
+					duration := time.Since(startTime)
+
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					bodyStr := string(bodyBytes)
+
+					isVuln := false
+					evidence := ""
+					confidence := 0.0
+
+					if pCtx.VulnerableByProbe && (strings.Contains(payload, "'") || strings.Contains(payload, "\"")) {
+						isVuln = true
+						confidence = 1.0
+						evidence = fmt.Sprintf("[Confidence: 1.00] SQL Probe Error in Cookie: %s", pCtx.ProbeEvidence)
+					} else {
+						lowerBody := strings.ToLower(bodyStr)
+						for _, sig := range rule.Signatures {
+							if strings.Contains(lowerBody, strings.ToLower(sig)) {
+								isVuln = true
+								confidence = 1.0
+								evidence = fmt.Sprintf("[Confidence: 1.00] SQL Error in Cookie: %s", sig)
+								break
+							}
+						}
+					}
+
+					// Time-based check for Cookie
+					if !isVuln && duration >= (baselineDuration + 5*time.Second) {
+						isVuln = true
+						confidence = 0.90
+						evidence = fmt.Sprintf("[Confidence: 0.90] Time-based SQLi via Cookie (took %v, baseline %v)", duration, baselineDuration)
+					}
+
+					// Differential Analysis for Cookie
+					if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 {
+						diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
+						minDelta := 10.0
+						if diffThreshold < 0.05 { minDelta = 5.0 }
+						
+						if diff > float64(baselineBodyLen)*diffThreshold || (baselineBodyLen < 200 && diff > minDelta) {
+							isVuln = true
+							confidence = 0.80
+							evidence = fmt.Sprintf("[Confidence: 0.80] Differential Anomaly Detected via Cookie")
+						}
+					}
+					
+					if isVuln {
+						mu.Lock()
+						key := cName + "_cookie"
+						existing, exists := bestVulns[key]
+						if !exists || confidence > existing.confidence {
+							bestVulns[key] = &bestVuln{
+								confidence: confidence,
+								vuln: domain.Vulnerability{
+									ID: uuid.New(), ScanID: scanID, Type: rule.Type, CWE: rule.CWE,
+									Severity: rule.Severity, Confidence: confidence, Context: sqliCtx.Database,
+									URL: ep.URL, Parameter: cName + " (Cookie)",
+									Payload: payload, Evidence: evidence, CreatedAt: time.Now(),
+								},
+							}
+						}
+						mu.Unlock()
+					}
+				}(cookieName, fVal, pLoad, sqliCtx)
+			}
+		}
+	}
+
+	// --- [PHASE 4: HEADER FUZZING] ---
+	for _, hName := range headerTargets {
+		if ctx.Err() != nil {
+			goto WaitAndReturn
+		}
+		
+		probeReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+		setupSQLiRequest(probeReq, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u)
+		probeReq.Header.Set(hName, "'\"")
+		sqliCtx := detectSQLiContext(ctx, client, probeReq, limiter, rule.Signatures, "SafeText")
+
+		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, maxPayloads, rule.Encoders)
+
+		for _, pLoad := range activePayloads {
+			if ctx.Err() != nil {
+				goto WaitAndReturn
+			}
+
+			mu.Lock()
+			if bv, exists := bestVulns[hName+"_header"]; exists && bv.confidence >= 1.0 {
+				mu.Unlock()
+				continue
+			}
+			mu.Unlock()
+
+			fuzzVariants := GenerateFuzzValues("SafeText", pLoad, strategy)
+			for _, fVal := range fuzzVariants {
+				if ctx.Err() != nil {
+					goto WaitAndReturn
+				}
+				wg.Add(1)
+				go func(hName, finalValue, payload string, pCtx SQLiContext) {
+					defer wg.Done()
+					select {
+					case <-ctx.Done():
+						return
+					case sem <- struct{}{}:
+					}
+					defer func() { <-sem }()
+
+					req, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+					setupSQLiRequest(req, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u)
+					req.Header.Set(hName, finalValue)
+
+					startTime := time.Now()
+					resp, err := doRequestWithRetry(ctx, client, req, limiter)
+					if err != nil {
+						return
+					}
+					duration := time.Since(startTime)
+
+					bodyBytes, _ := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					bodyStr := string(bodyBytes)
+
+					isVuln := false
+					evidence := ""
+					confidence := 0.0
+
+					if pCtx.VulnerableByProbe && (strings.Contains(payload, "'") || strings.Contains(payload, "\"")) {
+						isVuln = true
+						confidence = 1.0
+						evidence = fmt.Sprintf("[Confidence: 1.00] SQL Probe Error in Header: %s", pCtx.ProbeEvidence)
+					} else {
+						lowerBody := strings.ToLower(bodyStr)
+						for _, sig := range rule.Signatures {
+							if strings.Contains(lowerBody, strings.ToLower(sig)) {
+								isVuln = true
+								confidence = 1.0
+								evidence = fmt.Sprintf("[Confidence: 1.00] SQL Error in Header: %s", sig)
+								break
+							}
+						}
+					}
+
+					// Time-based check for Header
+					if !isVuln && duration >= (baselineDuration + 5*time.Second) {
+						isVuln = true
+						confidence = 0.90
+						evidence = fmt.Sprintf("[Confidence: 0.90] Time-based SQLi via Header (took %v, baseline %v)", duration, baselineDuration)
+					}
+
+					// Differential Analysis for Header
+					if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 {
+						diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
+						minDelta := 10.0
+						if diffThreshold < 0.05 { minDelta = 5.0 }
+						
+						if diff > float64(baselineBodyLen)*diffThreshold || (baselineBodyLen < 200 && diff > minDelta) {
+							isVuln = true
+							confidence = 0.80
+							evidence = fmt.Sprintf("[Confidence: 0.80] Differential Anomaly Detected via Header")
+						}
+					}
+
+					if isVuln {
+						mu.Lock()
+						key := hName + "_header"
+						existing, exists := bestVulns[key]
+						if !exists || confidence > existing.confidence {
+							bestVulns[key] = &bestVuln{
+								confidence: confidence,
+								vuln: domain.Vulnerability{
+									ID: uuid.New(), ScanID: scanID, Type: rule.Type, CWE: rule.CWE,
+									Severity: rule.Severity, Confidence: confidence, Context: sqliCtx.Database,
+									URL: ep.URL, Parameter: "Header:" + hName,
+									Payload: payload, Evidence: evidence, CreatedAt: time.Now(),
+								},
+							}
+						}
+						mu.Unlock()
+					}
+				}(hName, fVal, pLoad, sqliCtx)
+			}
+		}
+	}
+ WaitAndReturn:
+	wg.Wait()
+	// CHUYỂN ĐỔI TỪ MAP SANG SLICE ĐỂ TRẢ VỀ
+	for _, bv := range bestVulns {
+		vulns = append(vulns, bv.vuln)
+	}
 	return vulns
+}
+
+func setupSQLiRequest(req *http.Request, method string, params url.Values, format string, cookies map[string]string, u *url.URL) {
+	req.Header.Set("User-Agent", util.GetRandomUserAgent())
+	req.Header.Set("Connection", "close")
+	req.Header.Set("Referer", u.String())
+	req.Header.Set("Origin", u.Scheme+"://"+u.Host)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+
+	var cookieParts []string
+	for k, v := range cookies {
+		cookieParts = append(cookieParts, k+"="+v)
+	}
+	if len(cookieParts) > 0 {
+		req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
+	}
+
+	if strings.ToUpper(method) == "GET" {
+		var parts []string
+		for k, v := range params {
+			parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeSQLi(v[0]))
+		}
+		req.URL.RawQuery = strings.Join(parts, "&")
+	} else {
+		if format == domain.FormatJSON {
+			m := make(map[string]string)
+			for k, v := range params {
+				m[k] = v[0]
+			}
+			b, _ := json.Marshal(m)
+			req.Body = io.NopCloser(bytes.NewReader(b))
+			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+			req.ContentLength = int64(len(b))
+			req.Header.Set("Content-Type", "application/json")
+		} else {
+			var parts []string
+			for k, v := range params {
+				parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeSQLi(v[0]))
+			}
+			bodyStr := strings.Join(parts, "&")
+			req.Body = io.NopCloser(strings.NewReader(bodyStr))
+			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(bodyStr)), nil }
+			req.ContentLength = int64(len(bodyStr))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+	}
 }

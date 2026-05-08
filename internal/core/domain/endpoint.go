@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 )
@@ -19,7 +20,8 @@ const (
 type Endpoint struct {
 	URL    string   `json:"url"`
 	Method string   `json:"method"` // GET hoặc POST
-	Params []string `json:"params"` // Danh sách các tham số (ví dụ: ["id", "username", "password"])
+	Params []string `json:"params"` // Danh sách tên tham số (để tương thích ngược)
+	ParamData map[string]string `json:"param_data"` // Lưu cặp Name:DefaultValue (để Fuzzer thông minh hơn)
 
 	// ContentType quy định Header Content-Type khi Fuzzer gửi Request
 	ContentType string `json:"content_type"`
@@ -30,27 +32,47 @@ type Endpoint struct {
 	// IsMutating (Cờ an toàn): True nếu là POST/PUT/DELETE.
 	// Phục vụ tính năng Safe Mode (Chỉ quét GET) ở môi trường Production của khách hàng
 	IsMutating bool `json:"is_mutating"`
+
+	// Cookies lưu danh sách các Cookie đi kèm Endpoint này để Fuzzer có thể tấn công vào Cookie
+	Cookies map[string]string `json:"cookies"`
 }
 
 // GenerateHash tạo ra một chuỗi Hash duy nhất để lọc trùng lặp (Deduplication)
 // Ví dụ: 10 bài viết cùng cấu trúc ?id=... sẽ chỉ được quét 1 lần để tối ưu tài nguyên
 func (e *Endpoint) GenerateHash() string {
-	// Bóc tách URL gốc bỏ qua query string để gom nhóm
-	// baseURL := strings.Split(e.URL, "?")[0]
+	// [OPTIMIZATION]: Băm dựa trên cấu trúc (URL Path + Method + Param Names)
+	// Loại bỏ giá trị (Query Values) để tránh quét lặp lại cùng một logic ứng dụng
+	u, err := url.Parse(e.URL)
+	baseURL := e.URL
+	if err == nil {
+		baseURL = u.Scheme + "://" + u.Host + u.Path
+	}
 
-	// Sắp xếp tham số để đảm bảo tính nhất quán (id,name giống name,id)
-	sortedParams := make([]string, len(e.Params))
-	copy(sortedParams, e.Params)
-	sort.Strings(sortedParams)
+	// Sắp xếp tên tham số để đảm bảo tính nhất quán
+	var keys []string
+	if len(e.ParamData) > 0 {
+		for k := range e.ParamData {
+			keys = append(keys, k)
+		}
+	} else {
+		keys = e.Params
+	}
+	sort.Strings(keys)
 
-	// paramStr := strings.Join(sortedParams, ",")
-	raw := fmt.Sprintf("%s|%s|%s|%s",
-		strings.ToLower(e.URL),
+	// Sắp xếp tên cookie
+	var cookieKeys []string
+	for k := range e.Cookies {
+		cookieKeys = append(cookieKeys, k)
+	}
+	sort.Strings(cookieKeys)
+
+	raw := fmt.Sprintf("%s|%s|%s|%s|%s",
+		strings.ToLower(baseURL),
 		strings.ToUpper(e.Method),
-		strings.Join(sortedParams, ","),
+		strings.Join(keys, ","),
+		strings.Join(cookieKeys, ","),
 		e.PayloadFormat,
 	)
-	// rawString := fmt.Sprintf("%s|%s|%s", baseURL, e.Method, paramStr)
 
 	hash := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(hash[:])
