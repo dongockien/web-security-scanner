@@ -25,30 +25,28 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 		return vulns
 	}
 
+	var req *http.Request
 	var body io.Reader
 	if strings.ToUpper(ep.Method) != "GET" && ep.ParamData != nil {
 		form := url.Values{}
 		for k, v := range ep.ParamData {
 			form.Set(k, v)
 		}
-		body = strings.NewReader(form.Encode())
-	}
-
-	req, err := http.NewRequestWithContext(ctx, ep.Method, ep.URL, body)
-	if err != nil {
-		return vulns
-	}
-
-	if body != nil {
+		bodyStr := form.Encode()
+		body = strings.NewReader(bodyStr)
+		
+		var err error
+		req, err = http.NewRequestWithContext(ctx, ep.Method, ep.URL, body)
+		if err != nil {
+			return vulns
+		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("Content-Length", fmt.Sprintf("%d", len(fmt.Sprint(body)))) // Simplified for small form bodies
-		// Wait, a better way for Content-Length
-		bodyStr := ""
-		if strings.ToUpper(ep.Method) != "GET" && ep.ParamData != nil {
-			form := url.Values{}
-			for k, v := range ep.ParamData { form.Set(k, v) }
-			bodyStr = form.Encode()
-			req.Header.Set("Content-Length", fmt.Sprintf("%d", len(bodyStr)))
+		req.Header.Set("Content-Length", fmt.Sprintf("%d", len(bodyStr)))
+	} else {
+		var err error
+		req, err = http.NewRequestWithContext(ctx, ep.Method, ep.URL, nil)
+		if err != nil {
+			return vulns
 		}
 	}
 
