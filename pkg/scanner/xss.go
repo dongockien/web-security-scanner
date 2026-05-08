@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -233,6 +234,28 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 	}
 
 	client := httpclient.GlobalClient
+	
+	// --- [PHASE 0: BASELINE MEASUREMENT] ---
+	var baselineBodyLen int
+	var baselineStatusCode int
+	
+	baseReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+	if baseReq != nil {
+		setupXSSRequest(baseReq, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u)
+		respB, errB := doRequestWithRetry(ctx, client, baseReq, limiter)
+		if errB == nil && respB != nil {
+			baselineStatusCode = respB.StatusCode
+			bBytes, _ := io.ReadAll(respB.Body)
+			baselineBodyLen = len(bBytes)
+			respB.Body.Close()
+		}
+	}
+
+	if baselineStatusCode != 200 && baselineStatusCode != 0 {
+		l.Debug("XSS skipping endpoint due to non-200 baseline", zap.String("url", baseURL), zap.Int("status", baselineStatusCode))
+		// return vulns // Don't return, XSS might still work on error pages
+	}
+
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 10)
 
@@ -349,6 +372,19 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 								} else if currentCtx.Type == "script" {
 									severity = "High"
 								}
+							}
+						}
+
+						// [LAYER 2.3: DIFFERENTIAL ANALYSIS FOR XSS]
+						if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 && opts.DifferentialThreshold > 0 {
+							diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
+							minDelta := 10.0
+							if opts.DifferentialThreshold < 0.05 { minDelta = 5.0 }
+							
+							if diff > float64(baselineBodyLen)*opts.DifferentialThreshold || (baselineBodyLen < 200 && diff > minDelta) {
+								isVuln = true
+								confidence = 0.50
+								evidence = fmt.Sprintf("[Confidence: 0.50] Differential Anomaly Detected via Parameter")
 							}
 						}
 					}
@@ -480,6 +516,19 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 								}
 							}
 						}
+
+						// [LAYER 2.3: DIFFERENTIAL ANALYSIS FOR XSS]
+						if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 && opts.DifferentialThreshold > 0 {
+							diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
+							minDelta := 10.0
+							if opts.DifferentialThreshold < 0.05 { minDelta = 5.0 }
+							
+							if diff > float64(baselineBodyLen)*opts.DifferentialThreshold || (baselineBodyLen < 200 && diff > minDelta) {
+								isVuln = true
+								confidence = 0.50
+								evidence = fmt.Sprintf("[Confidence: 0.50] Differential Anomaly Detected via Cookie")
+							}
+						}
 					}
 
 					if isVuln {
@@ -589,6 +638,19 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 								if currentCtx.Type == "event" {
 									severity = "Critical"
 								}
+							}
+						}
+
+						// [LAYER 2.3: DIFFERENTIAL ANALYSIS FOR XSS]
+						if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 && opts.DifferentialThreshold > 0 {
+							diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
+							minDelta := 10.0
+							if opts.DifferentialThreshold < 0.05 { minDelta = 5.0 }
+							
+							if diff > float64(baselineBodyLen)*opts.DifferentialThreshold || (baselineBodyLen < 200 && diff > minDelta) {
+								isVuln = true
+								confidence = 0.50
+								evidence = fmt.Sprintf("[Confidence: 0.50] Differential Anomaly Detected via Header")
 							}
 						}
 					}

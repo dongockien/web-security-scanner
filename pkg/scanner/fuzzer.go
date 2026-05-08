@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-var placeholderRegex = regexp.MustCompile(`(?i)^(BenchmarkTest\d+|placeholder|test|id|val|arg|value|item|key)$`)
+var placeholderRegex = regexp.MustCompile(`(?i)^(BenchmarkTest\d+|placeholder|test|id|val|arg|value|item|key|admin|user|pass|password)$`)
 
 // GenerateFuzzValues tạo ra danh sách các giá trị biến thể để chèn vào tham số.
 // oVal: Giá trị gốc của tham số.
