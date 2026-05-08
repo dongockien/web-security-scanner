@@ -159,22 +159,29 @@ func (p *WorkerPool) worker() {
 				}
 			}
 
-			// 2. Quét XSS
-			xssVulns := scanner.CheckXSS(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.XssRule, job.FuzzStrategy, job.MaxPayloads, job.DifferentialThreshold, job.Limiter, logger.Log.Named("scanner.xss"))
-			if len(xssVulns) > 0 {
-				logger.Log.Info("Worker: Tìm thấy lỗi XSS", zap.String("url", job.Endpoint.URL), zap.Int("count", len(xssVulns)))
+			// [REFACTOR] Use ScanOptions for cleaner signatures
+			opts := scanner.ScanOptions{
+				Strategy:              job.FuzzStrategy,
+				MaxPayloads:           job.MaxPayloads,
+				DifferentialThreshold: job.DifferentialThreshold,
 			}
-			allVulns = append(allVulns, xssVulns...)
 
-			// 3. Quét SQLi
-			sqliVulns := scanner.CheckSQLInjection(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.SqliRule, job.FuzzStrategy, job.MaxPayloads, job.DifferentialThreshold, job.Limiter, logger.Log.Named("scanner.sqli"))
+			// 1. Quét SQL Injection
+			sqliVulns := scanner.CheckSQLInjection(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.SqliRule, opts, job.Limiter, logger.Log.Named("scanner.sqli"))
 			if len(sqliVulns) > 0 {
 				logger.Log.Info("Worker: Tìm thấy lỗi SQLi", zap.String("url", job.Endpoint.URL), zap.Int("count", len(sqliVulns)))
+				allVulns = append(allVulns, sqliVulns...)
 			}
-			allVulns = append(allVulns, sqliVulns...)
+
+			// 2. Quét XSS
+			xssVulns := scanner.CheckXSS(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.XssRule, opts, job.Limiter, logger.Log.Named("scanner.xss"))
+			if len(xssVulns) > 0 {
+				logger.Log.Info("Worker: Tìm thấy lỗi XSS", zap.String("url", job.Endpoint.URL), zap.Int("count", len(xssVulns)))
+				allVulns = append(allVulns, xssVulns...)
+			}
 
 			if job.SqliTimeRule != nil {
-				timeVulns := scanner.CheckSQLInjection(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.SqliTimeRule, job.FuzzStrategy, job.MaxPayloads, job.DifferentialThreshold, job.Limiter, logger.Log.Named("scanner.sqli_time"))
+				timeVulns := scanner.CheckSQLInjection(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.SqliTimeRule, opts, job.Limiter, logger.Log.Named("scanner.sqli_time"))
 				allVulns = append(allVulns, timeVulns...)
 			}
 

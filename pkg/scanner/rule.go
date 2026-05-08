@@ -21,6 +21,13 @@ type ScanRule struct {
 	AntiContexts []string          `json:"anti_contexts"`
 }
 
+// ScanOptions chứa các tùy chọn điều khiển hành vi của Scanner
+type ScanOptions struct {
+	Strategy              string
+	MaxPayloads           int
+	DifferentialThreshold float64
+}
+
 // ApplyEncoders xử lý pipeline mã hóa linh hoạt dựa trên cấu hình JSON
 func ApplyEncoders(payload string, encoders []string) string {
 	if len(encoders) == 0 {

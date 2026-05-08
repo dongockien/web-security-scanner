@@ -130,7 +130,7 @@ func analyzeReflection(body, probe string) XSSContext {
 }
 
 // generateSmartPayloads tạo danh sách payload tối ưu nhất cho ngữ cảnh hiện tại (Layer 2)
-func generateSmartPayloads(xssCtx XSSContext, originalPayloads []string, encoders []string, antiContexts []string) []string {
+func generateSmartPayloads(xssCtx XSSContext, originalPayloads []string, maxCount int, encoders []string, antiContexts []string) []string {
 	// [FEATURE] Anti-Context Check
 	for _, ac := range antiContexts {
 		if strings.EqualFold(xssCtx.Type, ac) {
@@ -157,9 +157,9 @@ func generateSmartPayloads(xssCtx XSSContext, originalPayloads []string, encoder
 		smart = append(smart, ApplyEncoders(p, encoders))
 	}
 
-	// Trả về tối đa 30 payload
-	if len(smart) > 30 {
-		return smart[:30]
+	// Trả về tối đa maxCount payload
+	if len(smart) > maxCount && maxCount > 0 {
+		return smart[:maxCount]
 	}
 	return smart
 }
@@ -198,7 +198,7 @@ func customPayloadEncodeXSS(payload string) string {
 	return url.QueryEscape(payload)
 }
 
-func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, strategy string, maxPayloads int, diffThreshold float64, limiter *rate.Limiter, l *zap.Logger) []domain.Vulnerability {
+func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, opts ScanOptions, limiter *rate.Limiter, l *zap.Logger) []domain.Vulnerability {
 	var vulns []domain.Vulnerability
 	var mu sync.Mutex
 	headerTargets := []string{"User-Agent", "Referer", "X-Forwarded-For", "X-Client-IP", "X-Real-IP"}
@@ -279,7 +279,7 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 		}
 
 		// [LAYER 2: SMART PAYLOAD GENERATION]
-		activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, rule.Encoders, rule.AntiContexts)
+		activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, opts.MaxPayloads, rule.Encoders, rule.AntiContexts)
 
 		for _, pLoad := range activePayloads {
 			if ctx.Err() != nil {
@@ -294,7 +294,7 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 			}
 			mu.Unlock()
 
-			fuzzVariants := GenerateFuzzValues(paramValues[0], pLoad, strategy)
+			fuzzVariants := GenerateFuzzValues(paramValues[0], pLoad, opts.Strategy)
 			for _, fVal := range fuzzVariants {
 				if ctx.Err() != nil {
 					goto WaitAndReturn
@@ -413,7 +413,7 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 			continue
 		}
 
-		activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, rule.Encoders, rule.AntiContexts)
+		activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, opts.MaxPayloads, rule.Encoders, rule.AntiContexts)
 
 		for _, pLoad := range activePayloads {
 			if ctx.Err() != nil {
@@ -428,7 +428,7 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 			}
 			mu.Unlock()
 
-			fuzzVariants := GenerateFuzzValues(cookieValue, pLoad, strategy)
+			fuzzVariants := GenerateFuzzValues(cookieValue, pLoad, opts.Strategy)
 			for _, fVal := range fuzzVariants {
 				if ctx.Err() != nil {
 					goto WaitAndReturn
@@ -528,7 +528,7 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 			continue
 		}
 
-		activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, rule.Encoders, rule.AntiContexts)
+		activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, opts.MaxPayloads, rule.Encoders, rule.AntiContexts)
 
 		for _, pLoad := range activePayloads {
 			if ctx.Err() != nil {
@@ -543,7 +543,7 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 			}
 			mu.Unlock()
 
-			fuzzVariants := GenerateFuzzValues("SafeText", pLoad, strategy)
+			fuzzVariants := GenerateFuzzValues("SafeText", pLoad, opts.Strategy)
 			for _, fVal := range fuzzVariants {
 				if ctx.Err() != nil {
 					goto WaitAndReturn

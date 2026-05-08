@@ -143,7 +143,7 @@ func customPayloadEncodeSQLi(payload string) string {
 	return url.QueryEscape(payload)
 }
 
-func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, strategy string, maxPayloads int, diffThreshold float64, limiter *rate.Limiter, l *zap.Logger) []domain.Vulnerability {
+func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, opts ScanOptions, limiter *rate.Limiter, l *zap.Logger) []domain.Vulnerability {
 	var vulns []domain.Vulnerability
 	var mu sync.Mutex
 	headerTargets := []string{"User-Agent", "Referer", "X-Forwarded-For", "X-Client-IP", "X-Real-IP"}
@@ -248,7 +248,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 		sqliCtx := detectSQLiContext(ctx, client, probeReq, limiter, rule.Signatures, origVal)
 
 		// [LAYER 2.1: SMART PAYLOAD GENERATION]
-		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, maxPayloads, rule.Encoders)
+		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, opts.MaxPayloads, rule.Encoders)
 
 		for _, pLoad := range activePayloads {
 			if ctx.Err() != nil {
@@ -263,7 +263,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 			}
 			mu.Unlock()
 
-			fuzzVariants := GenerateFuzzValues(origVal, pLoad, strategy)
+			fuzzVariants := GenerateFuzzValues(origVal, pLoad, opts.Strategy)
 			for _, fVal := range fuzzVariants {
 				if ctx.Err() != nil {
 					goto WaitAndReturn
@@ -334,9 +334,9 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 						diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
 						// DYNAMIC THRESHOLD: Nếu body cực nhỏ, ta vẫn dùng tỉ lệ threshold nhưng tối thiểu 5 bytes hoặc 10%
 						minDelta := 10.0
-						if diffThreshold < 0.05 { minDelta = 5.0 }
+						if opts.DifferentialThreshold < 0.05 { minDelta = 5.0 }
 						
-						if diff > float64(baselineBodyLen)*diffThreshold || (baselineBodyLen < 200 && diff > minDelta) {
+						if diff > float64(baselineBodyLen)*opts.DifferentialThreshold || (baselineBodyLen < 200 && diff > minDelta) {
 							isVuln = true
 							confidence = 0.80
 							evidence = fmt.Sprintf("[Confidence: 0.80] Differential Anomaly Detected")
@@ -390,7 +390,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 		setupSQLiRequest(probeReq, ep.Method, fuzzTargets, ep.PayloadFormat, fuzzCookies, u)
 		sqliCtx := detectSQLiContext(ctx, client, probeReq, limiter, rule.Signatures, cookieValue)
 
-		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, maxPayloads, rule.Encoders)
+		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, opts.MaxPayloads, rule.Encoders)
 
 		for _, pLoad := range activePayloads {
 			if ctx.Err() != nil {
@@ -404,7 +404,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 			}
 			mu.Unlock()
 
-			fuzzVariants := GenerateFuzzValues(cookieValue, pLoad, strategy)
+			fuzzVariants := GenerateFuzzValues(cookieValue, pLoad, opts.Strategy)
 			for _, fVal := range fuzzVariants {
 				if ctx.Err() != nil {
 					goto WaitAndReturn
@@ -469,9 +469,9 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 					if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 {
 						diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
 						minDelta := 10.0
-						if diffThreshold < 0.05 { minDelta = 5.0 }
+						if opts.DifferentialThreshold < 0.05 { minDelta = 5.0 }
 						
-						if diff > float64(baselineBodyLen)*diffThreshold || (baselineBodyLen < 200 && diff > minDelta) {
+						if diff > float64(baselineBodyLen)*opts.DifferentialThreshold || (baselineBodyLen < 200 && diff > minDelta) {
 							isVuln = true
 							confidence = 0.80
 							evidence = fmt.Sprintf("[Confidence: 0.80] Differential Anomaly Detected via Cookie")
@@ -511,7 +511,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 		probeReq.Header.Set(hName, "'\"")
 		sqliCtx := detectSQLiContext(ctx, client, probeReq, limiter, rule.Signatures, "SafeText")
 
-		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, maxPayloads, rule.Encoders)
+		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, opts.MaxPayloads, rule.Encoders)
 
 		for _, pLoad := range activePayloads {
 			if ctx.Err() != nil {
@@ -525,7 +525,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 			}
 			mu.Unlock()
 
-			fuzzVariants := GenerateFuzzValues("SafeText", pLoad, strategy)
+			fuzzVariants := GenerateFuzzValues("SafeText", pLoad, opts.Strategy)
 			for _, fVal := range fuzzVariants {
 				if ctx.Err() != nil {
 					goto WaitAndReturn
@@ -586,9 +586,9 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 					if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 {
 						diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
 						minDelta := 10.0
-						if diffThreshold < 0.05 { minDelta = 5.0 }
+						if opts.DifferentialThreshold < 0.05 { minDelta = 5.0 }
 						
-						if diff > float64(baselineBodyLen)*diffThreshold || (baselineBodyLen < 200 && diff > minDelta) {
+						if diff > float64(baselineBodyLen)*opts.DifferentialThreshold || (baselineBodyLen < 200 && diff > minDelta) {
 							isVuln = true
 							confidence = 0.80
 							evidence = fmt.Sprintf("[Confidence: 0.80] Differential Anomaly Detected via Header")
