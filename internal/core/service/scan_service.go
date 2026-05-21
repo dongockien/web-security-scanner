@@ -23,6 +23,7 @@ type ScanService interface {
 	CancelScan(ctx context.Context, userID uuid.UUID, id string) error
 	PauseScan(ctx context.Context, userID uuid.UUID, id string) error
 	ResumeScan(ctx context.Context, userID uuid.UUID, id string) error
+	ReplayDeadTasks(ctx context.Context, userID uuid.UUID, id string) error
 }
 
 type scanService struct {
@@ -195,4 +196,17 @@ func (s *scanService) ResumeScan(ctx context.Context, userID uuid.UUID, id strin
 
 	logger.Log.Info("Gateway: Đã phát lệnh RESUME thành công qua Kafka", zap.String("scan_id", id))
 	return nil
+}
+
+func (s *scanService) ReplayDeadTasks(ctx context.Context, userID uuid.UUID, id string) error {
+	scan, err := s.repo.GetByID(ctx, id, userID.String())
+	if err != nil {
+		return errors.New("phiên quét không tồn tại hoặc không có quyền truy cập")
+	}
+
+	if scan.Status != domain.StatusFailed && scan.Status != domain.StatusCompleted && scan.Status != domain.StatusAborted {
+		return errors.New("chỉ có thể replay tác vụ thất bại cho các phiên quét đã kết thúc hoặc thất bại")
+	}
+
+	return s.repo.ReplayDeadTasksForScan(ctx, id)
 }
