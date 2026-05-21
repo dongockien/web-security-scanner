@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/dongockien/web-security-scanner/pkg/logger"
 	myredis "github.com/dongockien/web-security-scanner/pkg/redis"
@@ -28,7 +29,11 @@ func StartControlSubscriber(ctx context.Context) {
 				scanID := parts[1]
 				logger.Log.Info("Worker: Nhận được tín hiệu CANCEL từ Gateway", zap.String("scan_id", scanID))
 
-				// Truy tìm ScanID trong bộ nhớ cục bộ của Worker này
+				// [FIX DB OVERLOAD]: Đánh dấu hủy ngay trên Redis để các Distributed Worker nhận biết lập tức
+				abortedKey := "scan:" + scanID + ":aborted"
+				myredis.Client.Set(ctx, abortedKey, "1", 10*time.Minute)
+
+				// Truy tìm ScanID trong bộ nhớ cục bộ của Worker này (đối với Orchestrator)
 				if cancelIntf, ok := ActiveScans.Load(scanID); ok {
 					if cancelFunc, valid := cancelIntf.(context.CancelFunc); valid {
 						logger.Log.Warn("Worker: Phát hiện process đang chạy trên node này. Kích hoạt KILL SWITCH (Cancel Context) lập tức!", zap.String("scan_id", scanID))
@@ -36,7 +41,7 @@ func StartControlSubscriber(ctx context.Context) {
 						ActiveScans.Delete(scanID)
 					}
 				} else {
-					logger.Log.Debug("Worker: Lệnh CANCEL bị bỏ qua (Process không chạy trên node này)", zap.String("scan_id", scanID))
+					logger.Log.Debug("Worker: Lệnh CANCEL đã được cache lên Redis cho các Micro-tasks", zap.String("scan_id", scanID))
 				}
 			}
 		}

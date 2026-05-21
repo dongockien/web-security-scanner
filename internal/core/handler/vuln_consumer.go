@@ -26,11 +26,9 @@ func (h *VulConsumerHandler) ConsumeClaim(session sarama.ConsumerGroupSession, c
 		h.l = logger.Named("kafka")
 	}
 	for message := range claim.Messages() {
-		h.l.Debug("Nhận được cảnh báo từ Kafka", zap.Int("bytes", len(message.Value)))
-
-		// Ném toàn bộ chuỗi JSON nhận được từ Kafka vào trạm phát sóng WebSocket
+		// Phát tán tin nhắn thuộc các lỗ hổng thu thập được về giao diện người dùng qua WebSocket
+		h.l.Debug("Phát tin nhắn tới WebSocket", zap.Int("bytes", len(message.Value)))
 		websocket.GlobalHub.Broadcast(message.Value)
-
 		session.MarkMessage(message, "")
 	}
 	return nil

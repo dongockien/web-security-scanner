@@ -51,6 +51,12 @@ func isMatch(csvCat string, dastTypes []string) bool {
 		if strings.Contains(dt, csvCat) {
 			return true
 		}
+		if csvCat == "sqli" && strings.Contains(dt, "sql-injection") {
+			return true
+		}
+		if csvCat == "xss" && strings.Contains(dt, "xss") {
+			return true
+		}
 		if csvCat == "pathtraver" && (strings.Contains(dt, "path") || strings.Contains(dt, "lfi") || strings.Contains(dt, "traversal")) {
 			return true
 		}

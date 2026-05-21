@@ -7,8 +7,5 @@ CREATE UNIQUE INDEX idx_vulns_unique ON vulnerabilities (
     scan_id,
     url,
     parameter,
-    payload,
-    type,
-    confidence,
-    context
+    type
 );

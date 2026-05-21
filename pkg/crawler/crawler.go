@@ -30,12 +30,12 @@ func normalizeURL(rawURL string) string {
 }
 
 // RunCrawler cào toàn bộ URL và bóc tách các tham số (Endpoint) có khả năng bị tấn công
-func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[string]string, excludePaths []string, ignoreRobots bool) ([]domain.Endpoint, error) {
+func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[string]string, excludePaths []string, ignoreRobots bool, maxEndpoints int, maxURLs int, maxSamePathVariants int) ([]domain.Endpoint, error) {
 	var endpoints []domain.Endpoint
 	var mu sync.Mutex
 
 	var urlCount int32
-	const maxURLs = 1000
+	// const maxURLs = 1000
 	parsedURL, err := url.Parse(targetURL)
 	if err != nil {
 		return nil, err
@@ -111,7 +111,7 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 	// BỘ LỌC 1: Ngăn Colly tải lại cùng một URL và chặn vòng lặp vô tận
 	c.OnRequest(func(r *colly.Request) {
 		currentCount := atomic.AddInt32(&urlCount, 1)
-		if currentCount > maxURLs {
+		if maxURLs > 0 && currentCount > int32(maxURLs) {
 			logger.Log.Warn("Crawler đã đạt giới hạn an toàn, tự động ngắt để chuyển sang Quét", zap.String("url", r.URL.String()))
 			r.Abort()
 			return
@@ -279,3 +279,4 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 	metrics.UrlsCrawledTotal.Add(float64(len(endpoints)))
 	return endpoints, nil
 }
+

@@ -17,10 +17,9 @@ import (
 	"github.com/dongockien/web-security-scanner/pkg/util"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
-	"golang.org/x/time/rate"
 )
 
-func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, limiter *rate.Limiter, l *zap.Logger) []domain.Vulnerability {
+func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, limiter Limiter, l *zap.Logger) []domain.Vulnerability {
 	var vulns []domain.Vulnerability
 	var mu sync.Mutex
 	client := httpclient.GlobalClient
@@ -59,16 +58,16 @@ func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID 
 		bodyStrB := string(bodyB)
 
 		for _, sig := range rule.Signatures {
-			if strings.Contains(strings.ToLower(bodyStrB), strings.ToLower(sig)) {
-				vulns = append(vulns, domain.Vulnerability{
-					ID: uuid.New(), ScanID: scanID, Type: "info-disclosure-passive", CWE: rule.CWE,
-					Severity: "Medium", Confidence: 0.5, Context: "Baseline Reflection",
-					URL: ep.URL, Parameter: "N/A (Passive)", Payload: "Baseline",
-					Evidence: "Phát hiện dấu hiệu rò rỉ trên trang gốc: " + sig, CreatedAt: time.Now(),
-				})
-				l.Info("⚠️ Info Disclosure FOUND (Passive)!", zap.String("url", ep.URL), zap.String("sig", sig))
-				break
-			}
+				if strings.Contains(strings.ToLower(bodyStrB), strings.ToLower(sig)) {
+					vulns = append(vulns, domain.Vulnerability{
+						ID: uuid.New(), ScanID: scanID, Type: "info-disclosure-passive", CWE: rule.CWE,
+						Severity: "Medium", Confidence: 0.5, Context: "Baseline Reflection",
+						URL: ep.URL, Parameter: "N/A (Passive)", Payload: "Baseline",
+						Evidence: "Phát hiện dấu hiệu rò rỉ trên trang gốc: " + sig, CreatedAt: time.Now(),
+					})
+					l.Info("Phát hiện rò rỉ thông tin qua phân tích thụ động (Passive info disclosure found)", zap.String("sig", sig))
+					break
+				}
 		}
 	}
 
@@ -87,6 +86,9 @@ func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID 
 	if fuzzTargets.Encode() != "" && len(rule.Payloads) > 0 {
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, 10)
+
+		// [FIX SPAM LOG]: Dùng map cục bộ để chỉ log 1 lần cho mỗi cặp (param, signature)
+		var foundMap sync.Map // key: param + sig
 
 		for paramName := range fuzzTargets {
 			for _, pLoad := range rule.Payloads {
@@ -121,6 +123,12 @@ func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID 
 
 					for _, sig := range rule.Signatures {
 						if strings.Contains(strings.ToLower(bodyStr), strings.ToLower(sig)) {
+							// Kiểm tra xem đã log lỗi này chưa để tránh spam Terminal
+							logKey := param + ":" + sig
+							if _, loaded := foundMap.LoadOrStore(logKey, true); !loaded {
+								l.Info("Phát hiện rò rỉ thông tin qua phân tích chủ động (Active info disclosure found)", zap.String("param", param), zap.String("sig", sig))
+							}
+
 							mu.Lock()
 							vulns = append(vulns, domain.Vulnerability{
 								ID: uuid.New(), ScanID: scanID, Type: rule.Type, CWE: rule.CWE,
@@ -129,7 +137,6 @@ func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID 
 								Evidence: "Phát hiện rò rỉ thông tin qua Payload: " + sig, CreatedAt: time.Now(),
 							})
 							mu.Unlock()
-							l.Info("⚠️ Info Disclosure FOUND (Active)!", zap.String("url", ep.URL), zap.String("param", param), zap.String("sig", sig))
 							break
 						}
 					}
@@ -160,7 +167,7 @@ func setupInfoRequest(req *http.Request, method string, params url.Values, forma
 	if strings.ToUpper(method) == "GET" {
 		var parts []string
 		for k, v := range params {
-			parts = append(parts, url.QueryEscape(k)+"="+v[0])
+			parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v[0]))
 		}
 		req.URL.RawQuery = strings.Join(parts, "&")
 	} else {
@@ -177,7 +184,7 @@ func setupInfoRequest(req *http.Request, method string, params url.Values, forma
 		} else {
 			var parts []string
 			for k, v := range params {
-				parts = append(parts, url.QueryEscape(k)+"="+v[0])
+				parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v[0]))
 			}
 			bodyStr := strings.Join(parts, "&")
 			req.Body = io.NopCloser(strings.NewReader(bodyStr))

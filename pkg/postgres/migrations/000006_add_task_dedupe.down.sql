@@ -1,0 +1,2 @@
+ALTER TABLE scan_tasks DROP COLUMN IF EXISTS task_key;
+DROP TABLE IF EXISTS task_dedupe;

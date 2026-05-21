@@ -639,6 +639,17 @@
                                                         class="w-full bg-slate-800/80 border border-slate-700 rounded p-1.5 text-[11px] text-slate-300 input-glow focus:outline-none font-mono">
                                                 </div>
                                                 <div>
+                                                    <div
+                                                        class="flex items-center gap-1 mb-1 tooltip-wrapper cursor-help">
+                                                        <label
+                                                            class="text-[9px] text-slate-400 uppercase font-bold block">Crawl
+                                                            Depth</label>
+                                                        <span class="tooltip-text">How deep the crawler goes. 1: Home only, 2: Links from home, 3: Links from depth 2. Recommended: 3.</span>
+                                                    </div>
+                                                    <input type="number" id="cfg-depth" value="3"
+                                                        class="w-full bg-slate-800/80 border border-slate-700 rounded p-1.5 text-[11px] text-slate-300 input-glow focus:outline-none font-mono">
+                                                </div>
+                                                <div>
                                                     <div class="flex items-center gap-1 mb-1 tooltip-wrapper cursor-help">
                                                         <label class="text-[9px] text-slate-400 uppercase font-bold block">Fuzzing Intensity</label>
                                                         <span class="tooltip-text">Strategy: Fast (Replace), Deep (Replace+Append), Enterprise (Replace+Append+Prefix).</span>
@@ -1058,6 +1069,10 @@
 
         let logTracker = {};
         let seenVulnTypes = { critical: new Set(), high: new Set(), medium: new Set(), low: new Set(), info: new Set() };
+        
+        // [BẢN VÁ ENTERPRISE]: Quản lý danh sách các lỗi Passive tập trung
+        const PASSIVE_TYPES = ['missing-header', 'weak-csp', 'info-leak', 'misconfigured-header', 'duplicate-header', 'cookie-no-httponly', 'cookie-no-secure'];
+
         let scanStartTime = null;
         let elapsedTimer = null;
 
@@ -1194,14 +1209,22 @@
             const savedToken = sessionStorage.getItem('dast_token');
             if (savedToken && savedToken !== "undefined" && savedToken !== "null") {
                 jwtToken = savedToken;
-                document.getElementById('overlay').classList.add('hidden');
+                const overlay = document.getElementById('overlay');
+                overlay.classList.add('hidden');
                 document.getElementById('dashboard-wrapper').classList.remove('opacity-0', 'pointer-events-none');
+                
+                // [RESILIENCE]: Khôi phục phiên quét đang chạy
+                const savedScanId = sessionStorage.getItem('active_scan_id');
+                if (savedScanId) {
+                    activeScanId = savedScanId;
+                    console.log("[Resilience] Recovered active scan session:", activeScanId);
+                    startPolling(activeScanId);
+                }
+
                 connectWebSocket();
-                setTimeout(() => {
-                    startGlobalTimers();
-                    loadScans(1);
-                    switchView('view-new-scan');
-                }, 500);
+                startGlobalTimers();
+                loadScans(1);
+                switchView('view-new-scan');
             }
         });
 
@@ -1546,6 +1569,7 @@
             try {
                 jwtToken = "";
                 sessionStorage.removeItem('dast_token');
+                sessionStorage.removeItem('active_scan_id');
                 if (ws) { ws.onclose = null; ws.close(); ws = null; }
                 stopAllTimers();
             } catch (e) {
@@ -1633,45 +1657,102 @@
             }
         }
         let wsReconnectAttempts = 0;
-        const MAX_RECONNECT_ATTEMPTS = 5;
+        const MAX_RECONNECT_ATTEMPTS = 10; // Tăng giới hạn cho môi trường Enterprise
+        let isConnecting = false;
+
         function connectWebSocket() {
+            if (isConnecting) return; // [CHẶN]: Không cho phép nhiều tiến trình kết nối song song
+            
             if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
-            if (ws) { ws.onclose = null; ws.close(); }
-            if (!jwtToken) return;
+            
+            // Đảm bảo dọn dẹp socket cũ triệt để
+            if (ws) {
+                console.log("[WS] Cleaning up old connection before retry...");
+                ws.onopen = null;
+                ws.onmessage = null;
+                ws.onclose = null;
+                ws.onerror = null;
+                try { ws.close(); } catch(e) {}
+                ws = null;
+            }
 
-            ws = new WebSocket(`${WS_URL}?token=${jwtToken}`);
+            if (!jwtToken) {
+                console.warn("[WS] No token available, skipping connection.");
+                return;
+            }
 
-            ws.onopen = () => {
-                wsReconnectAttempts = 0;
-                const uiStatus = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5 animate-pulse shadow-[0_0_8px_rgba(16,185,129,0.8)]"></span> Engine Online';
-                document.getElementById('ws-status-header').innerHTML = uiStatus;
-                document.getElementById('ws-status-sidebar').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-2 animate-pulse shadow-[0_0_5px_rgba(16,185,129,0.8)]"></span> ONLINE';
-            };
+            isConnecting = true;
+            console.log(`[WS] Connecting to gateway (Attempt ${wsReconnectAttempts + 1})...`);
+            
+            try {
+                ws = new WebSocket(`${WS_URL}?token=${jwtToken}`);
 
-            ws.onmessage = (event) => {
-                wsQueue.push(JSON.parse(event.data));
-                if (!isQueueRunning) {
-                    isQueueRunning = true;
-                    requestAnimationFrame(processWsQueue);
-                }
-            };
+                ws.onopen = () => {
+                    isConnecting = false;
+                    wsReconnectAttempts = 0;
+                    console.log("[WS] Gateway connection established. Syncing state...");
+                    
+                    const uiStatus = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5 animate-pulse shadow-[0_0_8px_rgba(16,185,129,0.8)]"></span> Engine Online';
+                    document.getElementById('ws-status-header').innerHTML = uiStatus;
+                    document.getElementById('ws-status-sidebar').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-2 animate-pulse shadow-[0_0_5px_rgba(16,185,129,0.8)]"></span> ONLINE';
+                };
 
-            ws.onclose = () => {
-                const uiStatus = '<span class="w-1.5 h-1.5 rounded-full bg-red-500 mr-1.5"></span> Engine Offline';
-                document.getElementById('ws-status-header').innerHTML = uiStatus;
-                document.getElementById('ws-status-sidebar').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-red-500 mr-2"></span> OFFLINE';
+                ws.onmessage = (event) => {
+                    try {
+                        const data = JSON.parse(event.data);
+                        
+                        // [BẢN VÁ ENTERPRISE]: Xử lý Batching (Dữ liệu gửi về có thể là 1 Array tin nhắn)
+                        if (Array.isArray(data)) {
+                            data.forEach(msg => wsQueue.push(msg));
+                        } else {
+                            wsQueue.push(data);
+                        }
+                        
+                        // [CIRCUIT BREAKER]: Nếu hàng đợi quá lớn (> 5000), dọn dẹp để bảo vệ RAM
+                        if (wsQueue.length > 5000) {
+                            wsQueue.splice(0, wsQueue.length - 2000);
+                        }
 
-                if (jwtToken !== "") {
-                    Toast.fire({ icon: 'warning', title: 'Connection Lost. Attempting to reconnect...' });
-                    wsReconnectAttempts++;
-                    if (wsReconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-                        console.warn("[Circuit Breaker] WebSocket failed too many times. Forcing termination.");
-                        logoutSystem();
-                    } else {
-                        wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+                        if (!isQueueRunning) {
+                            isQueueRunning = true;
+                            requestAnimationFrame(processWsQueue);
+                        }
+                    } catch (e) {
+                        console.error("[WS] Failed to parse message:", e, event.data);
                     }
-                }
-            };
+                };
+
+                ws.onerror = (err) => {
+                    isConnecting = false;
+                    console.error("[WS] Socket error occurred:", err);
+                };
+
+                ws.onclose = (e) => {
+                    isConnecting = false;
+                    const uiStatus = '<span class="w-1.5 h-1.5 rounded-full bg-red-500 mr-1.5"></span> Engine Offline';
+                    document.getElementById('ws-status-header').innerHTML = uiStatus;
+                    document.getElementById('ws-status-sidebar').innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-red-500 mr-2"></span> OFFLINE';
+
+                    if (jwtToken !== "") {
+                        wsReconnectAttempts++;
+                        // Tính toán thời gian chờ: Exponential Backoff (3s, 6s, 12s...) + Jitter (ngẫu nhiên)
+                        const delay = Math.min(30000, (Math.pow(2, wsReconnectAttempts) * 1000) + (Math.random() * 1000));
+                        
+                        console.warn(`[WS] Connection closed (Code: ${e.code}). Reconnecting in ${Math.round(delay/1000)}s...`);
+                        
+                        if (wsReconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+                            console.error("[WS] Circuit breaker triggered. Too many failed attempts.");
+                            Toast.fire({ icon: 'error', title: 'Socket Engine Failure. Please re-login.' });
+                            logoutSystem();
+                        } else {
+                            wsReconnectTimer = setTimeout(connectWebSocket, delay);
+                        }
+                    }
+                };
+            } catch (err) {
+                isConnecting = false;
+                console.error("[WS] Critical failure in WebSocket initialization:", err);
+            }
         }
         // WebSocket stream trimming
         function trimLogs() {
@@ -1690,117 +1771,145 @@
 
             const batch = wsQueue.splice(0, 5);
             const logsContainer = document.getElementById('live-logs');
-            batch.forEach(event => {
-                const emptyState = document.getElementById('empty-state');
-                if (emptyState) emptyState.style.display = 'none';
+            
+            try {
+                batch.forEach(event => {
+                    const emptyState = document.getElementById('empty-state');
+                    if (emptyState) emptyState.style.display = 'none';
 
-                vulnCounter++;
-                document.getElementById('stat-vulns').innerText = vulnCounter;
+                    vulnCounter++;
+                    document.getElementById('stat-vulns').innerText = vulnCounter;
 
-                const sev = event.severity.toLowerCase();
-                let theme = { border: 'border-slate-700', text: 'text-slate-400', bg: 'bg-slate-850/50' };
-                if (sev === 'critical') theme = { border: 'border-red-900/60', text: 'text-red-400', bg: 'bg-red-950/20' };
-                else if (sev === 'high') theme = { border: 'border-orange-800/60', text: 'text-orange-400', bg: 'bg-orange-950/10' };
-                else if (sev === 'medium') theme = { border: 'border-yellow-700/60', text: 'text-yellow-400', bg: 'bg-yellow-950/10' };
-                else if (sev === 'low') theme = { border: 'border-blue-700/60', text: 'text-blue-400', bg: 'bg-blue-900/10' };
-                else if (sev === 'info') theme = { border: 'border-slate-700', text: 'text-slate-300', bg: 'bg-slate-800/30' };
+                    const sev = event.severity.toLowerCase();
+                    let theme = { border: 'border-slate-700', text: 'text-slate-400', bg: 'bg-slate-850/50' };
+                    if (sev === 'critical') theme = { border: 'border-red-900/60', text: 'text-red-400', bg: 'bg-red-950/20' };
+                    else if (sev === 'high') theme = { border: 'border-orange-800/60', text: 'text-orange-400', bg: 'bg-orange-950/10' };
+                    else if (sev === 'medium') theme = { border: 'border-yellow-700/60', text: 'text-yellow-400', bg: 'bg-yellow-950/10' };
+                    else if (sev === 'low') theme = { border: 'border-blue-700/60', text: 'text-blue-400', bg: 'bg-blue-900/10' };
+                    else if (sev === 'info') theme = { border: 'border-slate-700', text: 'text-slate-300', bg: 'bg-slate-800/30' };
 
-                const safeUrl = escapeHTML(event.url);
-                const safeType = escapeHTML(event.type.toUpperCase());
-                const safeMessage = escapeHTML(event.message);
+                    const safeUrl = escapeHTML(event.url);
+                    const safeType = escapeHTML(event.type.toUpperCase());
+                    const safeMessage = escapeHTML(event.message);
 
-                // [FIX SYSTEM STATUS]: Tắt nút quay và báo hoàn thành
-                if (event.type === 'system-status') {
-                    if (event.message === 'COMPLETED' || event.message === 'ABORTED') {
-                        toggleScanButton(false);
-                        const btnLive = document.getElementById('btn-terminate-live');
-                        if (btnLive) btnLive.classList.add('hidden');
-                        
-                        const statWorker = document.getElementById('stat-worker');
-                        statWorker.innerText = event.message;
-                        statWorker.className = event.message === 'COMPLETED' ? 
-                            'text-xl font-black text-emerald-400 uppercase tracking-widest leading-none mt-2' : 
-                            'text-xl font-black text-orange-400 uppercase tracking-widest leading-none mt-2';
-                        
-                        const emptyState = document.getElementById('empty-state');
-                        if (emptyState) {
-                            emptyState.innerHTML = `<div class="text-slate-500 text-[10px] font-bold uppercase tracking-widest">Session ${event.message}</div>`;
-                            emptyState.style.display = 'flex';
+                    // [FIX SYSTEM STATUS]: Tắt nút quay và báo hoàn thành
+                    if (event.type === 'system-status') {
+                        if (event.message === 'COMPLETED' || event.message === 'ABORTED') {
+                            toggleScanButton(false);
+                            const btnLive = document.getElementById('btn-terminate-live');
+                            if (btnLive) btnLive.classList.add('hidden');
+                            
+                            const statWorker = document.getElementById('stat-worker');
+                            statWorker.innerText = event.message;
+                            statWorker.className = event.message === 'COMPLETED' ? 
+                                'text-xl font-black text-emerald-400 uppercase tracking-widest leading-none mt-2' : 
+                                'text-xl font-black text-orange-400 uppercase tracking-widest leading-none mt-2';
+                            
+                            const emptyState = document.getElementById('empty-state');
+                            if (emptyState) {
+                                emptyState.innerHTML = `<div class="text-slate-500 text-[10px] font-bold uppercase tracking-widest">Session ${event.message}</div>`;
+                                emptyState.style.display = 'flex';
+                            }
+                            
+                            Toast.fire({ icon: event.message === 'COMPLETED' ? 'success' : 'info', title: `Scan ${event.message}` });
                         }
-                        
-                        Toast.fire({ icon: event.message === 'COMPLETED' ? 'success' : 'info', title: `Scan ${event.message}` });
+                        return; 
                     }
-                    return; // ⚠️ RẤT QUAN TRỌNG: Phải return để nó không vẽ cái "system-status" vào danh sách lỗi!
-                }
 
-                const currentSignature = `${sev}_${event.type}_${event.url}`;
-
-                if (logTracker[currentSignature]) {
-                    logTracker[currentSignature].count++;
-                    const oldTitle = document.getElementById(logTracker[currentSignature].id + '-title');
-                    if (oldTitle) {
-                        oldTitle.innerHTML = `<span class="bg-indigo-600/80 border border-indigo-500/50 text-white px-1.5 py-0.5 rounded text-[9px] mr-2 shadow-sm font-bold animate-pulse">x${logTracker[currentSignature].count}</span> ${safeType}`;
-                        const block = document.getElementById(logTracker[currentSignature].id);
-                        if (block) {
-                            block.classList.add('border-indigo-500/50', 'bg-indigo-900/10');
-                            setTimeout(() => block.classList.remove('border-indigo-500/50', 'bg-indigo-900/10'), 300);
+                    // [BẢN VÁ ENTERPRISE 2.0]: Nhóm lỗi "Sắc nét" (Refined Deduplication)
+                    let currentSignature = `${sev}_${event.type}_${event.url}`;
+                    const isPassive = PASSIVE_TYPES.some(t => event.type.toLowerCase().includes(t));
+                    
+                    if (!event.parameter && isPassive) {
+                        try {
+                            const safeEvidence = unescape(encodeURIComponent(event.evidence || ''));
+                            const evidenceHash = btoa(safeEvidence).substring(0, 8);
+                            currentSignature = `${sev}_${event.type}_${evidenceHash}`;
+                        } catch (e) {
+                            console.warn("[Deduplication] Failed to hash evidence:", e);
                         }
                     }
-                } else {
-                    const newId = `log-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
-                    logTracker[currentSignature] = { id: newId, count: 1 };
 
-                    let logHTML = '';
-                    if (sev === 'low' || sev === 'info') {
-                        logHTML = `
-                        <div id="${newId}" class="flex items-center gap-3 p-2 bg-slate-900/50 border-l-2 ${theme.border} mb-1.5 log-enter text-[10px] hover:bg-slate-800/80 transition-colors rounded-r-md border border-y-slate-800 border-r-slate-800">
-                            <span class="px-1.5 py-0.5 rounded font-bold uppercase ${theme.text} ${theme.bg}">${event.severity}</span>
-                            <span id="${newId}-title" class="text-slate-300 font-bold truncate w-28 tracking-wide flex items-center" title="${safeType}">${safeType}</span>
-                            <span class="text-slate-500 font-mono truncate flex-1 opacity-80">${safeUrl}</span>
-                        </div>`;
+                    if (logTracker[currentSignature]) {
+                        logTracker[currentSignature].count++;
+                        const oldTitle = document.getElementById(logTracker[currentSignature].id + '-title');
+                        if (oldTitle) {
+                            oldTitle.innerHTML = `<span class="bg-indigo-600/80 border border-indigo-500/50 text-white px-1.5 py-0.5 rounded text-[9px] mr-2 shadow-sm font-bold animate-pulse">x${logTracker[currentSignature].count}</span> ${safeType}`;
+                            const block = document.getElementById(logTracker[currentSignature].id);
+                            if (block) {
+                                block.classList.add('border-indigo-500/50', 'bg-indigo-900/10');
+                                setTimeout(() => block.classList.remove('border-indigo-500/50', 'bg-indigo-900/10'), 300);
+                            }
+                        }
                     } else {
-                        logHTML = `
-                        <div id="${newId}" class="p-3 bg-slate-900/40 border-l-4 ${theme.border} mb-3 log-enter hover:bg-slate-800/60 transition-all rounded-r-lg border-y border-r border-slate-800/50 shadow-lg">
-                            <div class="flex justify-between items-start mb-2">
-                                <div class="flex items-center gap-2">
-                                    <span class="px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-tighter ${theme.text} ${theme.bg} border ${theme.border}">${event.severity}</span>
-                                    <span id="${newId}-title" class="text-xs font-bold text-slate-100 tracking-tight" title="${safeType}">${safeType}</span>
+                        const newId = `log-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+                        logTracker[currentSignature] = { id: newId, count: 1 };
+
+                        let logHTML = '';
+                        if (sev === 'low' || sev === 'info') {
+                            logHTML = `
+                            <div id="${newId}" class="flex items-center gap-3 p-2 bg-slate-900/50 border-l-2 ${theme.border} mb-1.5 log-enter text-[10px] hover:bg-slate-800/80 transition-colors rounded-r-md border border-y-slate-800 border-r-slate-800">
+                                <span class="px-1.5 py-0.5 rounded font-bold uppercase ${theme.text} ${theme.bg}">${event.severity}</span>
+                                <span id="${newId}-title" class="text-slate-300 font-bold truncate w-28 tracking-wide flex items-center" title="${safeType}">${safeType}</span>
+                                <span class="text-slate-500 font-mono truncate flex-1 opacity-80">${safeUrl}</span>
+                            </div>`;
+                        } else {
+                            logHTML = `
+                            <div id="${newId}" class="p-3 bg-slate-900/40 border-l-4 ${theme.border} mb-3 log-enter hover:bg-slate-800/60 transition-all rounded-r-lg border-y border-r border-slate-800/50 shadow-lg">
+                                <div class="flex justify-between items-start mb-2">
+                                    <div class="flex items-center gap-2">
+                                        <span class="px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-tighter ${theme.text} ${theme.bg} border ${theme.border}">${event.severity}</span>
+                                        <span id="${newId}-title" class="text-xs font-bold text-slate-100 tracking-tight" title="${safeType}">${safeType}</span>
+                                        ${event.cwe ? `<a href="https://cwe.mitre.org/data/definitions/${event.cwe.replace('CWE-', '')}.html" target="_blank" class="px-1.5 py-0.5 rounded text-[8px] font-bold bg-slate-800 text-slate-500 border border-slate-700/50 hover:text-blue-400 hover:border-blue-500/30 transition-colors uppercase tracking-tighter">🔗 ${event.cwe}</a>` : ''}
+                                    </div>
+                                    <span class="text-[9px] text-slate-500 font-mono">${new Date().toLocaleTimeString()}</span>
                                 </div>
-                                <span class="text-[9px] text-slate-500 font-mono">${new Date().toLocaleTimeString()}</span>
-                            </div>
-                            <p class="text-[11px] text-slate-300 leading-relaxed mb-3 font-medium">${safeMessage}</p>
-                            <div class="text-[9px] font-mono text-blue-400/70 truncate bg-[#060a13] p-2 rounded-md border border-slate-800" title="${safeUrl}">LOC: ${safeUrl}</div>
-                        </div>`;
+                                <p class="text-[11px] text-slate-300 leading-relaxed mb-2.5 font-medium">${safeMessage}</p>
+                                <div class="ml-1 pl-3 border-l border-slate-800/80 space-y-2 mb-3">
+                                    ${event.evidence ? `<div class="text-[10px] text-slate-400 italic leading-relaxed">"${escapeHTML(event.evidence)}"</div>` : ''}
+                                    <div class="flex flex-wrap gap-2 items-center">
+                                        ${event.parameter ? `<span class="text-[9px] uppercase font-bold text-slate-500 tracking-widest">Param: <span class="text-slate-300 font-mono">[${escapeHTML(event.parameter)}]</span></span>` : ''}
+                                        ${event.context ? `<span class="bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded text-[8px] font-bold border border-slate-700/50 uppercase tracking-tighter">Ctx: ${escapeHTML(event.context)}</span>` : ''}
+                                    </div>
+                                    ${event.payload && event.payload !== 'N/A' ? `<div class="bg-[#060a13] p-2 rounded-md text-[10px] font-mono text-red-400/90 break-all border border-slate-800/80 leading-relaxed shadow-inner">${escapeHTML(event.payload)}</div>` : ''}
+                                </div>
+                                <div class="flex justify-between items-center bg-[#060a13] p-2 rounded-md border border-slate-800/80">
+                                    <div class="text-[9px] font-mono text-blue-400/70 truncate flex-1" title="${safeUrl}">LOC: ${safeUrl}</div>
+                                    <div class="flex gap-3 ml-4">
+                                        <a href="https://google.com/search?q=remediation+${event.type}+${event.cwe}" target="_blank" class="text-[8px] font-bold text-slate-500 hover:text-slate-300 uppercase tracking-widest flex items-center gap-1 transition-colors">Google Fix</a>
+                                        <div class="w-px h-2.5 bg-slate-800 self-center"></div>
+                                        <a href="https://cwe.mitre.org/data/definitions/${(event.cwe || '200').replace('CWE-', '')}.html" target="_blank" class="text-[8px] font-black text-emerald-500/70 hover:text-emerald-400 uppercase tracking-widest flex items-center gap-1 transition-colors">MITRE Guide</a>
+                                    </div>
+                                </div>
+                            </div>`;
+                        }
+                        const row = document.createElement('div');
+                        row.innerHTML = logHTML;
+                        const rowEl = row.firstElementChild;
+                        if (isLogsPaused) pausedLogsBuffer.push(rowEl);
+                        else { logsContainer.appendChild(rowEl); logsContainer.scrollTop = logsContainer.scrollHeight; }
                     }
-                    const row = document.createElement('div');
-                    row.innerHTML = logHTML;
-                    const rowEl = row.firstElementChild;
 
-                    if (isLogsPaused) {
-                        pausedLogsBuffer.push(rowEl);
-                    } else {
-                        logsContainer.appendChild(rowEl);
-                        logsContainer.scrollTop = logsContainer.scrollHeight;
+                    if (seenVulnTypes[sev]) {
+                        seenVulnTypes[sev].add(event.type.toUpperCase());
+                        const descEl = document.getElementById(`leg-desc-${sev}`);
+                        if (descEl) descEl.innerText = Array.from(seenVulnTypes[sev]).join(', ');
                     }
-                }
+                    trimLogs();
 
-                if (seenVulnTypes[sev]) {
-                    seenVulnTypes[sev].add(event.type.toUpperCase());
-                    const descEl = document.getElementById(`leg-desc-${sev}`);
-                    if (descEl) descEl.innerText = Array.from(seenVulnTypes[sev]).join(', ');
-                }
-                trimLogs();
-
-                if (chartData.hasOwnProperty(sev)) {
-                    chartData[sev]++;
-                    severityChart.data.datasets[0].data = [chartData.critical, chartData.high, chartData.medium, chartData.low, chartData.info];
-                    severityChart.update();
-                    document.getElementById('chart-total').innerText = vulnCounter;
-
-                    const countEl = document.getElementById(`leg-count-${sev}`);
-                    if (countEl) countEl.innerText = chartData[sev];
-                }
-            });
+                    if (chartData.hasOwnProperty(sev)) {
+                        chartData[sev]++;
+                        severityChart.data.datasets[0].data = [chartData.critical, chartData.high, chartData.medium, chartData.low, chartData.info];
+                        severityChart.update();
+                        document.getElementById('chart-total').innerText = vulnCounter;
+                        const countEl = document.getElementById(`leg-count-${sev}`);
+                        if (countEl) countEl.innerText = chartData[sev];
+                    }
+                });
+            } catch (err) {
+                console.error("[Queue] Critical rendering error:", err);
+            }
+            
             requestAnimationFrame(processWsQueue);
         }
 
@@ -1809,6 +1918,7 @@
             document.getElementById('scan-type').value = 'SQL Injection';
             document.getElementById('auth-profile').value = 'none';
             document.getElementById('cfg-rps').value = '20';
+            document.getElementById('cfg-depth').value = '3';
             document.getElementById('cfg-exclude').value = '';
             document.getElementById('cfg-safemode').checked = false;
 
@@ -1837,24 +1947,30 @@
             }
 
             const configObj = {
-                rps: parseInt(document.getElementById('cfg-rps').value) || 20,
+                rate_limit: parseInt(document.getElementById('cfg-rps').value) || 20,
+                max_depth: parseInt(document.getElementById('cfg-depth').value) || 3,
                 ignore_robots: true, scan_type: scanType,
                 fuzz_strategy: document.getElementById('cfg-fuzz-strategy').value,
                 exclude_paths: document.getElementById('cfg-exclude').value.split(',').map(s => s.trim()).filter(s => s !== ""),
                 safe_mode: document.getElementById('cfg-safemode').checked,
-                cookies: { "security": "low" }
+                cookies: {}
             };
+            // Thêm cookie mặc định cho DVWA nếu dùng authProfile dvwa_admin
+            if (authProfile === 'dvwa_admin') {
+                configObj.cookies = { "security": "low" };
+            }
             if (loginCfg) configObj.login = loginCfg;
             toggleScanButton(true);
             try {
-                const response = await apiCall('/scans', 'POST', { target_url: targetUrl, config: JSON.stringify(configObj) });
+                const response = await apiCall('/scans', 'POST', { target_url: targetUrl, config: configObj });
                 if (response.ok) {
                     const resData = await response.json();
                     activeScanId = resData.data.id;
+                    sessionStorage.setItem('active_scan_id', activeScanId);
                     Toast.fire({ icon: 'info', title: 'Initiating Scanner...' });
 
                     document.getElementById('ctx-target').innerText = targetUrl;
-                    document.getElementById('ctx-rps').innerText = configObj.rps;
+                    document.getElementById('ctx-rps').innerText = configObj.rate_limit;
                     document.getElementById('btn-terminate-live').classList.remove('hidden');
                     switchView('view-live-console');
                     document.getElementById('stat-worker').innerText = 'SCANNING';
@@ -1916,7 +2032,17 @@
                     const data = await res.json();
 
                     document.getElementById('stat-urls').innerText = data.scan.total_urls_crawled;
-
+                    
+                    // [CHỈNH SỬA CHUYÊN NGHIỆP]: Cập nhật lại UI từ cấu hình thực tế trong DB
+                    try {
+                        const scanCfg = JSON.parse(data.scan.config);
+                        if (scanCfg && scanCfg.rate_limit) {
+                            document.getElementById('ctx-rps').innerText = scanCfg.rate_limit;
+                        }
+                        document.getElementById('ctx-target').innerText = data.scan.target_url;
+                    } catch(e) {
+                        console.error("Lỗi parse config:", e);
+                    }
                     if (data.scan.status === 'in_progress') {
                         document.getElementById('stat-worker').innerText = 'SCANNING';
                         document.getElementById('stat-worker').className = 'text-xl font-black text-blue-400 animate-pulse uppercase tracking-widest leading-none mt-2';
@@ -1990,9 +2116,18 @@
                         document.getElementById('stat-urls').innerText = latestScan.total_urls_crawled;
 
                         if (latestScan.status === 'in_progress') {
-
                             activeScanId = latestScan.id;
                             toggleScanButton(true);
+                            
+                            // [CHỈNH SỬA CHUYÊN NGHIỆP]: Cập nhật UI ngay lập tức khi load trang
+                            document.getElementById('ctx-target').innerText = latestScan.target_url;
+                            try {
+                                const cfg = JSON.parse(latestScan.config);
+                                if (cfg && cfg.rate_limit) {
+                                    document.getElementById('ctx-rps').innerText = cfg.rate_limit;
+                                }
+                            } catch(e) {}
+
                             document.getElementById('stat-worker').innerText = 'SCANNING';
                             document.getElementById('stat-worker').className = 'text-xl font-black text-blue-400 animate-pulse uppercase tracking-widest leading-none mt-2';
 
@@ -2060,6 +2195,8 @@
                 if (scan.status === 'completed') badge = '<span class="px-2.5 py-1 text-[9px] font-black uppercase tracking-widest rounded-full text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 shadow-[0_0_10px_rgba(16,185,129,0.1)]">Completed</span>';
                 else if (scan.status === 'in_progress') badge = '<span class="px-2.5 py-1 text-[9px] font-black uppercase tracking-widest rounded-full text-blue-400 bg-blue-500/10 border border-blue-500/20 animate-pulse shadow-[0_0_10px_rgba(59,130,246,0.1)]">Scanning</span>';
                 else if (scan.status === 'failed') badge = '<span class="px-2.5 py-1 text-[9px] font-black uppercase tracking-widest rounded-full text-red-400 bg-red-500/10 border border-red-500/20 shadow-[0_0_10px_rgba(239,68,68,0.1)]">Failed</span>';
+                else if (scan.status === 'aborted') badge = '<span class="px-2.5 py-1 text-[9px] font-black uppercase tracking-widest rounded-full text-orange-400 bg-orange-500/10 border border-orange-500/20 shadow-[0_0_10px_rgba(249,115,22,0.1)]">Aborted</span>';
+                else if (scan.status === 'paused') badge = '<span class="px-2.5 py-1 text-[9px] font-black uppercase tracking-widest rounded-full text-yellow-400 bg-yellow-500/10 border border-yellow-500/20 shadow-[0_0_10px_rgba(234,179,8,0.1)]">Paused</span>';
                 else badge = '<span class="px-2.5 py-1 text-[9px] font-black uppercase tracking-widest rounded-full text-slate-400 bg-slate-800">Pending</span>';
 
                 const safeUrl = escapeHTML(scan.target_url);
@@ -2134,17 +2271,27 @@
                 Toast.fire({ icon: 'warning', title: 'No data to export' });
                 return;
             }
+            
             let csvContent = "Severity,Type,Confidence,Context,URL,Parameter,Payload\n";
+            
+            // [BẢN VÁ]: Hàm Helper chuẩn hóa dữ liệu CSV theo RFC 4180 (Enterprise Standard)
+            const sanitizeCSV = (val) => {
+                if (val === null || val === undefined) return '""';
+                // Ép về string và thay thế 1 dấu " thành 2 dấu "" để tránh vỡ cột
+                return `"${String(val).replace(/"/g, '""')}"`; 
+            };
+
             window.currentVulnerabilities.forEach(group => {
                 group.instances.forEach(ins => {
+                    // Áp dụng sanitizeCSV cho TẤT CẢ các trường để đảm bảo an toàn tuyệt đối
                     const row = [
-                        `"${group.severity}"`,
-                        `"${group.type}"`,
-                        `"${ins.confidence || 0}"`,
-                        `"${ins.context || ''}"`,
-                        `"${ins.url}"`,
-                        `"${ins.parameter}"`,
-                        `"${(ins.payload || '').replace(/"/g, '""')}"`
+                        sanitizeCSV(group.severity),
+                        sanitizeCSV(group.type),
+                        sanitizeCSV(ins.confidence || 0),
+                        sanitizeCSV(ins.context || ''),
+                        sanitizeCSV(ins.url),
+                        sanitizeCSV(ins.parameter || ''),
+                        sanitizeCSV(ins.payload || '')
                     ].join(',');
                     csvContent += row + "\n";
                 });
@@ -2201,6 +2348,9 @@
                 else if (sev === 'low') bClass = 'border-blue-900/40';
 
                 const safeType = escapeHTML(group.type);
+                // [BẢN VÁ]: Lấy CWE an toàn từ instance đầu tiên
+                const cweCode = (group.instances && group.instances.length > 0) ? group.instances[0].cwe : null; 
+
                 return `
                     <div class="bg-slate-850/80 rounded-xl border ${bClass} overflow-hidden shadow-sm">
                         <div class="px-4 py-3 bg-slate-900/50 flex justify-between items-center border-b border-slate-700/50">
@@ -2211,6 +2361,8 @@
                                     (sev === 'medium' ? 'bg-yellow-500 shadow-[0_0_8px_rgba(234,179,8,0.6)]' : 
                                     (sev === 'low' ? 'bg-blue-500' : 'bg-slate-500')))}"></span>
                                 <h4 class="font-bold text-slate-200 text-xs uppercase tracking-widest">${safeType}</h4>
+                                
+                                ${cweCode ? `<a href="https://cwe.mitre.org/data/definitions/${cweCode.replace('CWE-', '')}.html" target="_blank" class="ml-2 px-1.5 py-0.5 rounded text-[8px] font-bold bg-slate-800 text-slate-500 border border-slate-700/50 hover:text-blue-400 hover:border-blue-500/30 transition-colors uppercase tracking-tighter" title="View MITRE Guidance">🔗 ${cweCode}</a>` : ''}
                             </div>
                             <span class="bg-[#0a0f18] text-slate-400 px-2.5 py-1 rounded text-[9px] font-bold border border-slate-700/50 uppercase tracking-wider">FOUND: ${group.count}</span>
                         </div>
@@ -2231,10 +2383,13 @@
                                             <span class="bg-blue-600/10 text-blue-400 px-1.5 py-0.5 rounded text-[8px] font-bold border border-blue-500/20 uppercase tracking-tighter">Conf: ${(ins.confidence * 100).toFixed(0)}%</span>
                                         </div>
                                     </div>
-                                    <div class="ml-5.5 pl-5 border-l-2 border-slate-800/80">
-                                        <span class="text-[8px] uppercase font-bold text-slate-500 block mb-1.5 tracking-widest">Param: <span class="text-slate-300 font-mono ml-1">[${safeParam}]</span></span>
-                                        <div class="bg-[#060a13] p-2.5 rounded-md text-[10px] font-mono text-red-400/90 break-all border border-slate-800/80 leading-relaxed shadow-inner">${safePayload}</div>
+                                    
+                                    ${(ins.parameter || (ins.payload && ins.payload !== 'N/A')) ? `
+                                    <div class="ml-6 pl-5 border-l-2 border-slate-800/80">
+                                        ${ins.parameter ? `<span class="text-[8px] uppercase font-bold text-slate-500 block mb-1.5 tracking-widest">Param: <span class="text-slate-300 font-mono ml-1">[${safeParam}]</span></span>` : ''}
+                                        ${ins.payload && ins.payload !== 'N/A' ? `<div class="bg-[#060a13] p-2.5 rounded-md text-[10px] font-mono text-red-400/90 break-all border border-slate-800/80 leading-relaxed shadow-inner">${safePayload}</div>` : ''}
                                     </div>
+                                    ` : ''}
                                 </div>`
                 }).join('')}
                         </div>

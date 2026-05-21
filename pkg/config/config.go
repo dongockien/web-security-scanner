@@ -19,11 +19,28 @@ type Config struct {
 	RedisPort     string `mapstructure:"REDIS_PORT"`
 	RedisPassword string `mapstructure:"REDIS_PASSWORD"`
 
-	KafkaBrokers    string `mapstructure:"KAFKA_BROKERS"`
-	JWTSecret       string `mapstructure:"JWT_SECRET"`
+	KafkaBrokers       string `mapstructure:"KAFKA_BROKERS"`
+	KafkaScanGroup     string `mapstructure:"KAFKA_SCAN_GROUP"`
+	KafkaEndpointGroup string `mapstructure:"KAFKA_ENDPOINT_GROUP"`
+	KafkaApiVulnGroup  string `mapstructure:"KAFKA_API_VULN_GROUP"`
+	KafkaPartitions    int    `mapstructure:"KAFKA_PARTITIONS"`
+	JWTSecret          string `mapstructure:"JWT_SECRET"`
 	WorkerPoolSize     int    `mapstructure:"WORKER_POOL_SIZE"`
 	MaxConnsPerHost    int    `mapstructure:"MAX_CONNS_PER_HOST"`
 	DeduplicateHeaders bool   `mapstructure:"DEDUPLICATE_HEADERS"`
+
+	RulesDir                 string `mapstructure:"RULES_DIR"`
+	DefaultRPS               int    `mapstructure:"DEFAULT_RPS"`
+	DefaultMaxPayloads       int    `mapstructure:"DEFAULT_MAX_PAYLOADS"`
+	MaxComprehensivePayloads int    `mapstructure:"MAX_COMPREHENSIVE_PAYLOADS"`
+	DefaultCrawlDepth        int    `mapstructure:"DEFAULT_CRAWL_DEPTH"`
+	MaxCrawlDepth            int    `mapstructure:"MAX_CRAWL_DEPTH"`
+	MaxScanDuration          string `mapstructure:"MAX_SCAN_DURATION"`
+	ProgressPollInterval     string `mapstructure:"PROGRESS_POLL_INTERVAL"`
+	MaxXssSafeCapping        int    `mapstructure:"MAX_XSS_SAFE_CAPPING"`
+	MaxSqliSafeCapping       int    `mapstructure:"MAX_SQLI_SAFE_CAPPING"`
+	MaxSecondaryCapping      int    `mapstructure:"MAX_SECONDARY_CAPPING"`
+	MetricsPort              string `mapstructure:"METRICS_PORT"`
 }
 
 func LoadConfig(path string) (*Config, error) {

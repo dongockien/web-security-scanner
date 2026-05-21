@@ -78,20 +78,108 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 	}
 	defer resp.Body.Close()
 
-	for headerName, checkDetails := range rule.Checks {
-		if resp.Header.Get(headerName) == "" {
+	// [PHASE 1: POSITIVE COOKIE ANALYSIS]
+	respCookies := resp.Cookies()
+	for _, cookie := range respCookies {
+		// Check HttpOnly
+		if !cookie.HttpOnly {
 			vulns = append(vulns, domain.Vulnerability{
-				ID:        uuid.New(),
-				ScanID:    scanID,
-				Type:      rule.Type + "-" + strings.ToLower(headerName),
-				CWE:       checkDetails.CWE,
-				Severity:  rule.Severity,
-				Confidence: 1.0,
-				Context:    "Passive Header Check",
-				URL:       ep.URL,
-				Evidence:  fmt.Sprintf("Missing security header: %s. %s", headerName, checkDetails.Evidence),
+				ID: uuid.New(), ScanID: scanID, Type: "cookie-no-httponly", CWE: "CWE-1004",
+				Severity: "Medium", Confidence: 1.0, Context: "Cookie: " + cookie.Name,
+				URL: ep.URL, Evidence: fmt.Sprintf("Cookie '%s' missing HttpOnly flag", cookie.Name),
 				CreatedAt: time.Now(),
 			})
+		}
+		// Check Secure
+		if !cookie.Secure && strings.HasPrefix(ep.URL, "https") {
+			vulns = append(vulns, domain.Vulnerability{
+				ID: uuid.New(), ScanID: scanID, Type: "cookie-no-secure", CWE: "CWE-614",
+				Severity: "Medium", Confidence: 1.0, Context: "Cookie: " + cookie.Name,
+				URL: ep.URL, Evidence: fmt.Sprintf("Cookie '%s' missing Secure flag on HTTPS", cookie.Name),
+				CreatedAt: time.Now(),
+			})
+		}
+	}
+
+	// [PHASE 2: ENHANCED HEADER ANALYSIS (DATA-DRIVEN POSITIVE MODEL)]
+	isHTTPS := strings.HasPrefix(ep.URL, "https")
+
+	if rule != nil && rule.Checks != nil {
+		for expectedHeaderName, config := range rule.Checks {
+			// HSTS chỉ áp dụng cho giao thức HTTPS
+			if strings.EqualFold(expectedHeaderName, "Strict-Transport-Security") && !isHTTPS {
+				continue
+			}
+
+			// [BẢN VÁ TỬ HUYỆT]: Duyệt thủ công toàn bộ Header map để vét sạch mọi giá trị
+			// Chống lại việc Go hoặc Server lưu key không chuẩn (Non-canonical)
+			var foundValues []string
+			for respHeaderKey, respHeaderVals := range resp.Header {
+				if strings.EqualFold(respHeaderKey, expectedHeaderName) {
+					foundValues = append(foundValues, respHeaderVals...)
+				}
+			}
+			
+			if len(foundValues) == 0 {
+				// Báo lỗi Missing Header dựa trên Evidence trong JSON
+				vulns = append(vulns, domain.Vulnerability{
+					ID: uuid.New(), ScanID: scanID, Type: "missing-header-" + strings.ToLower(expectedHeaderName),
+					CWE: config.CWE, Severity: rule.Severity, Confidence: 1.0, Context: "Response Header",
+					URL: ep.URL, Evidence: fmt.Sprintf("Evidence: %s", config.Evidence),
+					CreatedAt: time.Now(),
+				})
+			} else {
+				// Check trùng lặp Header (Lỗi cấu hình server phổ biến)
+				if len(foundValues) > 1 {
+					vulns = append(vulns, domain.Vulnerability{
+						ID: uuid.New(), ScanID: scanID, Type: "duplicate-header-" + strings.ToLower(expectedHeaderName),
+						CWE: config.CWE, Severity: "Low", Confidence: 1.0, Context: "Response Header",
+						URL: ep.URL, Evidence: fmt.Sprintf("Evidence: Multiple %s headers found (Misconfiguration) - Values: %v", expectedHeaderName, foundValues),
+						CreatedAt: time.Now(),
+					})
+				}
+				
+				// --- [LOGIC XÁC THỰC GIÁ TRỊ (VALUE VALIDATION)] ---
+				valLower := strings.ToLower(strings.TrimSpace(foundValues[0]))
+
+				if strings.EqualFold(expectedHeaderName, "X-Frame-Options") {
+					if valLower != "deny" && valLower != "sameorigin" {
+						vulns = append(vulns, domain.Vulnerability{
+							ID: uuid.New(), ScanID: scanID, Type: "misconfigured-header-xfo", CWE: "CWE-1021",
+							Severity: "Medium", Confidence: 1.0, Context: "Response Header",
+							URL: ep.URL, Evidence: fmt.Sprintf("Invalid X-Frame-Options value: '%s'. Expected: DENY or SAMEORIGIN", foundValues[0]),
+							CreatedAt: time.Now(),
+						})
+					}
+				} else if strings.EqualFold(expectedHeaderName, "X-Content-Type-Options") {
+					if valLower != "nosniff" {
+						vulns = append(vulns, domain.Vulnerability{
+							ID: uuid.New(), ScanID: scanID, Type: "misconfigured-header-xcto", CWE: "CWE-693",
+							Severity: "Medium", Confidence: 1.0, Context: "Response Header",
+							URL: ep.URL, Evidence: fmt.Sprintf("Invalid X-Content-Type-Options value: '%s'. Expected: nosniff", foundValues[0]),
+							CreatedAt: time.Now(),
+						})
+					}
+				} else if strings.EqualFold(expectedHeaderName, "Content-Security-Policy") {
+					if strings.Contains(valLower, "'unsafe-inline'") || strings.Contains(valLower, "'unsafe-eval'") {
+						vulns = append(vulns, domain.Vulnerability{
+							ID: uuid.New(), ScanID: scanID, Type: "weak-csp", CWE: "CWE-1021",
+							Severity: "Medium", Confidence: 1.0, Context: "Response Header",
+							URL: ep.URL, Evidence: fmt.Sprintf("Weak CSP: Contains 'unsafe-inline' or 'unsafe-eval': %s", foundValues[0]),
+							CreatedAt: time.Now(),
+						})
+					}
+				} else if strings.EqualFold(expectedHeaderName, "Strict-Transport-Security") {
+					if !strings.Contains(valLower, "max-age=") {
+						vulns = append(vulns, domain.Vulnerability{
+							ID: uuid.New(), ScanID: scanID, Type: "misconfigured-header-hsts", CWE: "CWE-523",
+							Severity: "Medium", Confidence: 1.0, Context: "Response Header",
+							URL: ep.URL, Evidence: fmt.Sprintf("HSTS header missing 'max-age' directive: %s", foundValues[0]),
+							CreatedAt: time.Now(),
+						})
+					}
+				}
+			}
 		}
 	}
 	return vulns

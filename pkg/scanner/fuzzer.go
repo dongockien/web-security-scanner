@@ -18,15 +18,21 @@ func GenerateFuzzValues(oVal, payload, strategy string) []string {
 		return []string{payload}
 	}
 
-	switch strings.ToLower(strategy) {
-	case "deep":
-		// Deep: Thử cả Replace và Append
-		return []string{payload, oVal + payload}
-	case "enterprise":
-		// Enterprise: Thử cả Replace, Append và Prefix
-		return []string{payload, oVal + payload, payload + oVal}
-	default:
-		// Fast (Default): Chỉ Replace (Chiến thuật thắng lợi của bản Custom)
-		return []string{payload}
+	var variants []string
+	strat := strings.ToLower(strategy)
+
+	// 1. Luôn luôn có Replace (Mọi chế độ)
+	variants = append(variants, payload)
+
+	// 2. Deep & Enterprise hỗ trợ Append
+	if strat == "deep" || strat == "enterprise" {
+		variants = append(variants, oVal+payload)
 	}
+
+	// 3. Chỉ Enterprise hỗ trợ Prefix
+	if strat == "enterprise" {
+		variants = append(variants, payload+oVal)
+	}
+
+	return variants
 }

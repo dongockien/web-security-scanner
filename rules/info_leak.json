@@ -3,7 +3,7 @@
   "type": "info-leak",
   "cwe": "CWE-200",
   "severity": "info",
-  "encoders": ["url_encode"],
+  "encoders": [],
   "fuzz_params": {
     "page": "index"
   },

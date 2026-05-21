@@ -6,6 +6,7 @@ import (
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 var Log *zap.Logger
@@ -16,30 +17,58 @@ func InitLogger() {
 		mode = "development"
 	}
 
-	var config zap.Config
+	// 1. Cấu hình Encoder (Định dạng Log)
+	var encoderConfig zapcore.EncoderConfig
 	if mode == "development" {
-		config = zap.NewDevelopmentConfig()
-		config.EncoderConfig.EncodeLevel = zapcore.CapitalColorLevelEncoder
+		encoderConfig = zap.NewDevelopmentEncoderConfig()
+		encoderConfig.EncodeLevel = zapcore.CapitalColorLevelEncoder
 	} else {
-		config = zap.NewProductionConfig()
-		config.EncoderConfig.TimeKey = "timestamp"
-		config.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
+		encoderConfig = zap.NewProductionEncoderConfig()
+		encoderConfig.TimeKey = "timestamp"
+		encoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
 	}
 
-	// [ENTERPRISE STANDARD]: Mặc định là InfoLevel để chống ngập lụt Log (Log Flooding).
-	// Chỉ cho phép in Debug (các HTTP Payload Fuzzing) khi Dev chỉ định rõ ràng qua ENV.
-	logLevelStr := os.Getenv("LOG_LEVEL")
-	if strings.ToLower(logLevelStr) == "debug" {
-		config.Level = zap.NewAtomicLevelAt(zapcore.DebugLevel)
-	} else {
-		config.Level = zap.NewAtomicLevelAt(zapcore.InfoLevel)
+	// 2. Thiết lập Log Rotation (Ghi ra file)
+	fileWriter := zapcore.AddSync(&lumberjack.Logger{
+		Filename:   "scanner.log",
+		MaxSize:    100,  // megabytes
+		MaxBackups: 10,   // số lượng file cũ tối đa
+		MaxAge:     30,   // số ngày giữ log tối đa
+		Compress:   true, // nén file log cũ
+	})
+
+	// 0. Đọc Log Level từ môi trường (Chuẩn Enterprise: Cho phép chỉnh độ chi tiết mà không sửa code)
+	logLevel := zapcore.InfoLevel
+	envLevel := strings.ToLower(os.Getenv("LOG_LEVEL"))
+	switch envLevel {
+	case "debug":
+		logLevel = zapcore.DebugLevel
+	case "warn":
+		logLevel = zapcore.WarnLevel
+	case "error":
+		logLevel = zapcore.ErrorLevel
 	}
 
-	config.OutputPaths = []string{"stdout"}
-	l, err := config.Build(zap.AddCaller())
-	if err != nil {
-		os.Exit(1)
-	}
+	// 3. Thiết lập các Core (Luồng log)
+	// Luồng 1: Console (Terminal) - Độ chi tiết phụ thuộc vào cấu hình môi trường
+	consoleCore := zapcore.NewCore(
+		zapcore.NewConsoleEncoder(encoderConfig),
+		zapcore.AddSync(os.Stdout),
+		zap.NewAtomicLevelAt(logLevel),
+	)
+
+	// Luồng 2: File - Ghi toàn bộ từ DEBUG trở lên để phục vụ điều tra
+	fileCore := zapcore.NewCore(
+		zapcore.NewJSONEncoder(encoderConfig),
+		fileWriter,
+		zap.NewAtomicLevelAt(zapcore.DebugLevel),
+	)
+
+	// 4. Kết hợp các Core bằng NewTee
+	core := zapcore.NewTee(consoleCore, fileCore)
+
+	// 5. Build Logger
+	l := zap.New(core, zap.AddCaller())
 	Log = l
 	zap.ReplaceGlobals(l)
 }

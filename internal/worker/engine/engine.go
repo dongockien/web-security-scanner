@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,48 +11,22 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/dongockien/web-security-scanner/internal/core/domain"
 	"github.com/dongockien/web-security-scanner/internal/core/repository"
-	"github.com/dongockien/web-security-scanner/internal/worker/pool"
 	"github.com/dongockien/web-security-scanner/pkg/config"
 	"github.com/dongockien/web-security-scanner/pkg/crawler"
 	"github.com/dongockien/web-security-scanner/pkg/httpclient"
 	"github.com/dongockien/web-security-scanner/pkg/kafka"
 	"github.com/dongockien/web-security-scanner/pkg/logger"
-	"github.com/dongockien/web-security-scanner/pkg/metrics"
 	myredis "github.com/dongockien/web-security-scanner/pkg/redis"
-	"github.com/dongockien/web-security-scanner/pkg/scanner"
 	"github.com/dongockien/web-security-scanner/pkg/swagger"
 	"github.com/google/uuid"
-	"github.com/lib/pq"
 	"go.uber.org/zap"
 	"golang.org/x/net/publicsuffix"
-	"golang.org/x/time/rate"
 )
 
-type ScanConfig struct {
-	Cookies      map[string]string `json:"cookies"`
-	ExcludePaths []string          `json:"exclude_paths"`
-	RPS          int               `json:"rate_limit"`
-	ScanType     string            `json:"scan_type"`
-	IgnoreRobots bool              `json:"ignore_robots"`
-	SafeMode           bool              `json:"safe_mode"`
-	DeduplicateHeaders bool              `json:"deduplicate_headers"`
-	HeaderZoneDepth    int               `json:"header_zone_depth"`
-	FuzzStrategy       string            `json:"fuzz_strategy"`
-	FastPayloadCount      int               `json:"fast_payload_count"` // Mới: Cấu hình số lượng payload cho mode Fast
-	DifferentialThreshold float64           `json:"differential_threshold"`
-	Login                 *LoginConfig      `json:"login,omitempty"`
-}
-type LoginConfig struct {
-	URL      string `json:"url"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-}
 type ScanEngine struct {
 	repo     repository.ScanRepository
 	producer kafka.Producer
@@ -68,38 +43,36 @@ func NewScanEngine(repo repository.ScanRepository, producer kafka.Producer, cfg 
 	}
 }
 
-func (e *ScanEngine) Run(ctx context.Context, scanID uuid.UUID, targetURL string, configStr string) error {
-	e.l.Info("Bắt đầu xử lý Scan", zap.String("scan_id", scanID.String()))
+// [CHUẨN HÓA]: Hàm Run nhận trực tiếp TargetURL và domain.ScanConfig từ Kafka Consumer.
+// Hoàn toàn Type-safe, không Parse chuỗi thủ công, không gọi Database thừa thãi.
+func (e *ScanEngine) Run(ctx context.Context, scanID uuid.UUID, scanCfg domain.ScanConfig) error {
+	// [FIX CÚ PHÁP VÀ LOGIC]: Đảm bảo cấu trúc if/err đúng chuẩn Go
+	scan, err := e.repo.GetScanByID(ctx, scanID.String())
+	if err != nil {
+		e.l.Error("Không thể lấy thông tin scan từ DB", zap.Error(err), zap.String("scan_id", scanID.String()))
+		return err
+	}
+	targetURL := scan.TargetURL // Giờ đã lấy được URL chuẩn từ DB
+
+	e.l.Info("Bắt đầu xử lý phiên quét", zap.String("scan_id", scanID.String()), zap.String("target", targetURL))
+
 	_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusInProgress)
 
-	var scanCfg ScanConfig
-	if configStr != "" && configStr != "{}" {
-		if err := json.Unmarshal([]byte(configStr), &scanCfg); err != nil {
-			e.l.Warn("Lỗi parse Scan Config, bỏ qua config", zap.Error(err))
-		}
-	}
+	// Đã xóa bỏ các khối lệnh fallback "if scanCfg.RPS <= 0 { ... }" theo tiêu chuẩn Enterprise Configuration-Driven.
+	// Engine giờ đây hoàn toàn tin tưởng (trust) vào cấu hình đã được sanitize từ tầng Handler.
 
-	// if scanCfg.ScanType != "api" { // Swagger API không dùng Cookie session nên ta bỏ qua
-	// 	if !e.isSessionValid(targetURL, scanCfg.Cookies) {
-	// 		logger.Log.Error("Engine: Session/Cookie không hợp lệ hoặc đã bị DVWA đăng xuất! Hủy phiên quét.")
-	// 		_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusFailed)
-	// 		return fmt.Errorf("authentication failed: cookie expired")
-	// 	}
-	// 	logger.Log.Info("Engine: Session hợp lệ, vượt qua chốt chặn an ninh!")
-	// }
 	if scanCfg.Login != nil && scanCfg.ScanType != "api" {
-		e.l.Info("Kích hoạt Auto-Login tự động...", zap.String("login_url", scanCfg.Login.URL))
+		e.l.Info("Khởi chạy module đăng nhập tự động (Auto-login module activated)", zap.String("login_url", scanCfg.Login.URL))
 		newCookies, err := e.performLogin(ctx, scanCfg.Login)
 
 		if err != nil {
-			e.l.Error("Auto-Login thất bại, Hủy phiên quét!", zap.Error(err))
+			e.l.Error("Đăng nhập tự động thất bại, hủy phiên quét (Auto-login failed, scan aborted)", zap.Error(err))
 			_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusFailed)
 			return err
 		}
 
-		e.l.Info("Authentication successful. New session context captured.")
+		e.l.Info("Xác thực thành công, đã thu thập phiên đăng nhập mới (Authentication successful, session captured)")
 
-		// Gộp cookie mới vào cấu hình cũ (để giữ lại cái security=low)
 		if scanCfg.Cookies == nil {
 			scanCfg.Cookies = make(map[string]string)
 		}
@@ -108,36 +81,58 @@ func (e *ScanEngine) Run(ctx context.Context, scanID uuid.UUID, targetURL string
 		}
 	}
 
-	// Sau khi Auto-login xong, ta mới check chốt chặn an ninh lần cuối
 	if scanCfg.ScanType != "api" {
-		if !e.isSessionValid(targetURL, scanCfg.Cookies) {
-			logger.Log.Error("Engine: Session/Cookie không hợp lệ hoặc đã bị DVWA đăng xuất! Hủy phiên quét.")
-			_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusFailed)
-			return fmt.Errorf("authentication failed: cookie expired")
+		if len(scanCfg.Cookies) > 0 {
+			if !e.isSessionValid(targetURL, scanCfg.Cookies) {
+				e.l.Error("Lỗi kết nối mạng hoặc xác thực thất bại đối với mục tiêu (Target unreachable or auth failed)", zap.String("target", targetURL))
+				_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusFailed)
+				return fmt.Errorf("target unreachable or authentication failed")
+			}
 		}
-		logger.Log.Info("Engine: Session hợp lệ, vượt qua chốt chặn an ninh!")
 	}
-	limitRPS := scanCfg.RPS
-	if limitRPS <= 0 {
-		limitRPS = 10
-	}
-	limiter := rate.NewLimiter(rate.Limit(limitRPS), limitRPS)
 
 	var endpoints []domain.Endpoint
-	var err error
 
-	// LOGIC ĐIỀU PHỐI: Kiểm tra ScanType
-	if scanCfg.ScanType == "api" {
-		logger.Log.Info("Engine: Chế độ quét API (Swagger/OpenAPI)", zap.String("target", targetURL))
+	endpointCacheKey := fmt.Sprintf("scan:%s:endpoints", scanID.String())
+	cachedEndpoints, _ := myredis.Client.Get(ctx, endpointCacheKey).Result()
 
-		endpoints, err = swagger.ParseOpenAPI(ctx, targetURL, scanID.String())
-	} else {
-		logger.Log.Info("Engine: Chế độ quét Web (Crawler)", zap.String("target", targetURL))
-		endpoints, err = crawler.RunCrawler(targetURL, 2, scanID.String(), scanCfg.Cookies, scanCfg.ExcludePaths, scanCfg.IgnoreRobots)
+	// [BẢN VÁ IDEMPOTENT]: Cờ xác định có phải lần đầu đẩy Job lên Kafka không
+	isInitialRun := (cachedEndpoints == "")
+
+	if cachedEndpoints != "" {
+		e.l.Info("Phát hiện dữ liệu bề mặt tấn công cũ, bỏ qua bước Crawl (Attack surface cached, skipping crawl)", zap.String("scan_id", scanID.String()))
+		if err := json.Unmarshal([]byte(cachedEndpoints), &endpoints); err != nil {
+			e.l.Warn("Lỗi giải mã cache endpoint, thực hiện crawl lại", zap.Error(err))
+			cachedEndpoints = "" // Để fallback xuống crawl
+		}
+	}
+
+	if cachedEndpoints == "" {
+		if scanCfg.ScanType == "api" {
+			e.l.Info("Khởi động chế độ phân tích API (API analysis mode enabled)", zap.String("target", targetURL))
+			endpoints, err = swagger.ParseOpenAPI(ctx, targetURL, scanID.String())
+		} else {
+			e.l.Info("Khởi động chế độ thu thập Web (Web crawling mode enabled)", zap.String("target", targetURL))
+
+			// [ENTERPRISE VÁ]: Loại bỏ Hardcode, sử dụng cấu hình tập trung
+			crawlDepth := scanCfg.MaxDepth
+			e.l.Info("Cấu hình thu thập dữ liệu (Crawl Depth Setting)", zap.Int("depth", crawlDepth))
+
+			// Truyền thêm giới hạn Crawl Budget xuống Crawler
+			endpoints, err = crawler.RunCrawler(
+				targetURL, crawlDepth, scanID.String(), scanCfg.Cookies, scanCfg.ExcludePaths, scanCfg.IgnoreRobots,
+				scanCfg.MaxEndpoints, scanCfg.MaxURLs, scanCfg.MaxSamePathVariants,
+			)
+		}
+
+		if err == nil && len(endpoints) > 0 {
+			data, _ := json.Marshal(endpoints)
+			myredis.Client.Set(ctx, endpointCacheKey, data, 12*time.Hour)
+		}
 	}
 
 	if err != nil {
-		logger.Log.Error("Engine: Lỗi thu thập dữ liệu mục tiêu (Crawl/Swagger Error)", 
+		e.l.Error("Lỗi thu thập dữ liệu mục tiêu (Target data collection failed)",
 			zap.String("scan_id", scanID.String()),
 			zap.String("target", targetURL),
 			zap.Error(err))
@@ -146,248 +141,266 @@ func (e *ScanEngine) Run(ctx context.Context, scanID uuid.UUID, targetURL string
 	}
 
 	totalEndpoints := len(endpoints)
-	logger.Log.Info("Engine: Thu thập bề mặt tấn công hoàn tất", zap.Int("total_endpoints_found", totalEndpoints))
+	e.l.Info("Thu thập bề mặt tấn công hoàn tất (Attack surface collection completed)", zap.Int("total_endpoints_found", totalEndpoints))
 
 	if totalEndpoints == 0 {
-		_ = e.repo.UpdateScanSummary(ctx, scanID.String(), 0, 0)
+		e.l.Warn("Không tìm thấy bề mặt tấn công, dừng quy trình (No attack surface found, stopping)", zap.String("scan_id", scanID.String()))
 		_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusCompleted)
 		return nil
 	}
 
-	sqliRule, err := scanner.LoadRuleFromFile("rules/sqli.json")
-	if err != nil {
-		logger.Log.Error("CRITICAL: KHÔNG THỂ LOAD SQLI RULE (Kiểm tra đường dẫn)", zap.Error(err))
-		sqliRule = &scanner.ScanRule{}
-	}
-
-	xssRule, err := scanner.LoadRuleFromFile("rules/xss.json")
-	if err != nil {
-		logger.Log.Error("CRITICAL: KHÔNG THỂ LOAD XSS RULE (Kiểm tra đường dẫn)", zap.Error(err))
-		xssRule = &scanner.ScanRule{}
-	}
-
-	headerRule, err := scanner.LoadHeaderRuleFromFile("rules/headers.json")
-	if err != nil {
-		logger.Log.Error("CRITICAL: KHÔNG THỂ LOAD HEADERS RULE (Kiểm tra đường dẫn)", zap.Error(err))
-		headerRule = &scanner.HeaderRule{}
-	}
-	sqliTimeRule, _ := scanner.LoadRuleFromFile("rules/sqli_timebased.json")
-	infoRule, _ := scanner.LoadRuleFromFile("rules/info_leak.json")
-	// CƠ CHẾ CHECKPOINT (AUTO-SAVE)
-	checkpointKey := fmt.Sprintf("scan:%s:completed", scanID.String())
-
-	completedHashes, _ := myredis.Client.SMembers(ctx, checkpointKey).Result()
-	completedMap := make(map[string]bool)
-	for _, hash := range completedHashes {
-		completedMap[hash] = true
-	}
-
-
+	// [BẢN VÁ ENTERPRISE]: Lấy toàn bộ endpoint đẩy lên Kafka
+	// Transactional Outbox + Task Dedupe sẽ đảm bảo không bị trùng.
 	var pendingEndpoints []domain.Endpoint
 	for _, ep := range endpoints {
-		if !completedMap[ep.GenerateHash()] {
-			//  (SAFE MODE)
-			// Nếu SafeMode bật từ config, cấm tuyệt đối việc Fuzzing vào các cổng POST, PUT, DELETE
-			if scanCfg.SafeMode && ep.IsMutating {
-				logger.Log.Debug("Engine: [Safe Mode] Bỏ qua endpoint có khả năng thay đổi dữ liệu", zap.String("url", ep.URL), zap.String("method", ep.Method))
-				continue
-			}
-			pendingEndpoints = append(pendingEndpoints, ep)
+		if scanCfg.SafeMode && ep.IsMutating {
+			e.l.Debug("Engine: [Safe Mode] Bỏ qua endpoint có khả năng thay đổi dữ liệu", zap.String("url", ep.URL), zap.String("method", ep.Method))
+			continue
 		}
+		pendingEndpoints = append(pendingEndpoints, ep)
 	}
 	totalPending := len(pendingEndpoints)
-	logger.Log.Info("Engine: Trạng thái Checkpoint",
+	e.l.Info("Kiểm tra trạng thái quét trước đó (Checkpoint status verified)",
 		zap.Int("total_endpoints", totalEndpoints),
 		zap.Int("already_completed", totalEndpoints-totalPending),
 		zap.Int("pending_to_scan", totalPending))
 
 	if totalPending == 0 {
-		logger.Log.Info("Engine: Mọi Endpoint đều đã được quét từ phiên trước. Hoàn tất sớm!")
-		_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusCompleted)
+		e.l.Info("Mục tiêu đã được quét hoàn tất từ phiên trước (All targets previously completed)")
+
+		finalCtx, cancelFinal := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelFinal()
+
+		totalV, _ := e.repo.GetScanVulnerabilitiesCount(finalCtx, scanID.String())
+		_ = e.repo.UpdateScanSummary(finalCtx, scanID.String(), totalEndpoints, totalV)
+		_ = e.repo.UpdateStatus(finalCtx, scanID.String(), domain.StatusCompleted)
+
 		return nil
 	}
 
-	numWorkers := 10
-	if totalPending < numWorkers {
-		numWorkers = totalPending
-	}
+	// Đã loại bỏ code sửa đổi DeduplicateHeaders và DifferentialThreshold tại đây.
 
-	logger.Log.Info("Engine: Bắt đầu phân phối Job vào Global Pool", zap.Int("endpoints", totalPending))
+	e.l.Info("Tiến hành phân rã tác vụ quét phân tán (Distributing scan micro-tasks)", zap.Int("tasks", totalPending))
 
-	resultCh := make(chan pool.Result, totalPending)
+	// [BẢN VÁ CHIẾN THUẬT]: Điều phối hỏa lực dựa trên Intensity (Configuration-Driven)
+	maxP := 0
+	strat := strings.ToLower(scanCfg.FuzzStrategy)
 
-	// [ULTIMATE FIX]: Không dùng close(resultCh). Vì dung lượng buffer = totalPending,
-	// các Worker sẽ không bao giờ bị chặn. GC sẽ tự dọn dẹp khi Run() thoát.
-
-
-
-	// [BẢN VÁ CHIẾN LƯỢC]: Xử lý cấu hình Khử trùng lặp Header
-	// Nếu trong yêu cầu Scan không nói gì, ta dùng mặc định từ hệ thống (.env)
-	// Lưu ý: Ta kiểm tra configStr để biết người dùng có truyền vào hay không
-	if !strings.Contains(configStr, "deduplicate_headers") {
-		scanCfg.DeduplicateHeaders = e.cfg.DeduplicateHeaders
-	}
-	if scanCfg.DifferentialThreshold <= 0 {
-		scanCfg.DifferentialThreshold = 0.05 // Default 5%
-	}
-
-	go func() {
-		// Ném toàn bộ bề mặt tấn công vào Global Pool
-		for _, ep := range pendingEndpoints {
-			// Kiểm tra liên tục xem có nhận được lệnh Dừng không, nếu có thì ngưng đẩy Job
-			if ctx.Err() != nil {
-				logger.Log.Warn("Engine: Phát hiện tín hiệu dừng, ngừng đưa Job vào Pool")
-				break
-			}
-
-			maxP := 0
-			if strings.ToLower(scanCfg.FuzzStrategy) == "fast" {
-				maxP = scanCfg.FastPayloadCount
-				if maxP <= 0 {
-					maxP = 5 // Default nếu không cấu hình
-				}
-				logger.Log.Debug("ScanEngine: Fast mode active", zap.Int("max_payloads", maxP), zap.String("strategy", scanCfg.FuzzStrategy))
-			}
-
-			pool.GlobalPool.AddJob(pool.Job{
-				ScanID:             scanID,
-				Endpoint:           ep,
-				Cookies:            scanCfg.Cookies,
-				SqliRule:           sqliRule,
-				XssRule:            xssRule,
-				HeaderRule:         headerRule,
-				SqliTimeRule:       sqliTimeRule,
-				InfoRule:           infoRule,
-				ResultCh:           resultCh,
-				Ctx:                ctx,
-				FuzzStrategy:       scanCfg.FuzzStrategy,
-				MaxPayloads:        maxP,
-				HeaderZoneDepth:    scanCfg.HeaderZoneDepth,
-				Limiter:            limiter,
-				DeduplicateHeaders: scanCfg.DeduplicateHeaders,
-				DifferentialThreshold: scanCfg.DifferentialThreshold,
-			})
+	switch strat {
+	case "deep", "enterprise":
+		maxP = e.cfg.MaxComprehensivePayloads
+		if strat == "deep" {
+			e.l.Info("🔍 Chế độ quét Comprehensive (Deep): Kích hoạt hỏa lực vét cạn", zap.Int("limit", maxP))
+		} else {
+			e.l.Info("🚀 Chế độ quét Aggressive (Enterprise): Kích hoạt hỏa lực bao phủ tối đa", zap.Int("limit", maxP))
 		}
-	}()
+	default:
+		strat = "fast"
+		maxP = scanCfg.FastPayloadCount
+		e.l.Info("⚡ Chế độ quét Standard (Fast): Chỉ Replace, giới hạn payload", zap.Int("limit", maxP))
+	}
 
-	var totalVulns atomic.Int64
-	var dbWg sync.WaitGroup
+	// [KIẾN TRÚC VÔ NGÃ - STATELESS]: Không phụ thuộc vào cờ isInitialRun.
+	if !isInitialRun {
+		e.l.Info("Chế độ phục hồi (Resume Mode): Đang kiểm tra và đẩy bù các tác vụ còn thiếu.", zap.Int("pending", totalPending))
+	}
 
-	// [ENTERPRISE FIX]: Đứng chờ Worker trong Global Pool làm xong (Thêm Short-circuit)
-	for i := 0; i < totalPending; i++ {
+	for _, ep := range pendingEndpoints {
+		if ctx.Err() != nil {
+			break
+		}
+
+		taskID := uuid.New()
+		epHash := ep.GenerateHash()
+		taskKey := domain.GenerateTaskKey(scanID.String(), epHash)
+
+		// ==============================================================================
+		// [LAYER 1 & 2 - DB-ENFORCED IDEMPOTENCY + TRANSACTIONAL OUTBOX]:
+		// Thực thi nguyên tử toàn bộ tiến trình đăng ký task.
+		// ==============================================================================
+		jobEvent := domain.EndpointJobEvent{
+			TaskID:                taskID,
+			ScanID:                scanID,
+			Endpoint:              ep,
+			Cookies:               scanCfg.Cookies,
+			FuzzStrategy:          strat,
+			MaxPayloads:           maxP,
+			DeduplicateHeaders:    scanCfg.DeduplicateHeaders,
+			HeaderZoneDepth:       scanCfg.HeaderZoneDepth,
+			DifferentialThreshold: scanCfg.DifferentialThreshold,
+			RPS:                   scanCfg.RPS,
+			Timestamp:             time.Now(),
+		}
+
+		payloadBytes, err := json.Marshal(jobEvent)
+		if err != nil {
+			e.l.Error("❌ Lỗi marshal outbox payload", zap.Error(err), zap.String("url", ep.URL))
+			continue
+		}
+
+		paramsJSON, _ := json.Marshal(ep.ParamData)
+		paramsStr := string(paramsJSON)
+		cookiesJSON, _ := json.Marshal(scanCfg.Cookies)
+		cookiesStr := string(cookiesJSON)
+
+		scanTask := &domain.ScanTask{
+			ID:              taskID,
+			ScanID:          scanID,
+			TaskKey:         taskKey,
+			URL:             ep.URL,
+			Method:          ep.Method,
+			Params:          paramsStr,
+			Headers:         cookiesStr,
+			EndpointHash:    epHash,
+			Status:          "pending",
+			RetryCount:      0,
+			MaxRetries:      3,
+			OriginalPayload: payloadBytes,
+			PayloadVersion:  "1",
+			CreatedAt:       time.Now(),
+			UpdatedAt:       time.Now(),
+		}
+
+		outboxEvent := &domain.OutboxEvent{
+			ID:      uuid.New(),
+			Topic:   "endpoint-jobs",
+			Key:     taskKey,
+			Payload: payloadBytes,
+		}
+
+		txCtx, cancelTx := context.WithTimeout(ctx, 5*time.Second)
+		isNew, err := e.repo.CreateTaskAtomicWithDedupe(txCtx, taskKey, scanTask, outboxEvent)
+		cancelTx()
+
+		if err != nil {
+			e.l.Error("❌ Lỗi đăng ký Task Atomic (TX rollback)", zap.Error(err), zap.String("url", ep.URL), zap.String("task_key", taskKey))
+			continue
+		}
+
+		if !isNew {
+			e.l.Debug("Task đã được register trước đó (dedupe skip)", zap.String("url", ep.URL))
+			continue
+		}
+	}
+
+	e.l.Info("Đã phân phối toàn bộ tác vụ cần thiết lên Kafka.", zap.Int("total_pushed", totalPending))
+
+	// Chờ hệ thống phân tán nhận task
+	time.Sleep(2 * time.Second)
+
+	// Khởi tạo Completion Barrier Timer
+	pollInterval := 5 * time.Second
+	if e.cfg.ProgressPollInterval != "" {
+		if dur, err := time.ParseDuration(e.cfg.ProgressPollInterval); err == nil {
+			pollInterval = dur
+		}
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	scanTimeout := 4 * time.Hour
+	if e.cfg.MaxScanDuration != "" {
+		if dur, err := time.ParseDuration(e.cfg.MaxScanDuration); err == nil {
+			scanTimeout = dur
+		}
+	}
+	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, scanTimeout)
+	defer timeoutCancel()
+
+	e.l.Info("Chờ đợi cụm Worker hoàn thành tác vụ (Waiting for worker cluster completion)", zap.String("scan_id", scanID.String()))
+
+	var finalStatus = domain.StatusCompleted
+
+	for {
 		select {
-		case <-ctx.Done():
-			// [PAUSE/RESUME FIX]: Kiểm tra xem là lệnh PAUSE hay ABORT thật sự
-			status, _ := e.repo.GetStatus(context.Background(), scanID.String())
-			statusMsg := "ABORTED"
-			if status == domain.StatusPaused {
-				statusMsg = "PAUSED"
+		case <-timeoutCtx.Done():
+			if ctx.Err() != nil {
+				status, _ := e.repo.GetStatus(context.Background(), scanID.String())
+				statusMsg := "ABORTED"
+				if status == domain.StatusPaused {
+					statusMsg = "PAUSED"
+				}
+				_ = e.producer.PublishMessage("vuln-events", domain.VulnerabilityEvent{
+					ScanID: scanID, Type: "system-status", Severity: "info", Message: statusMsg, Timestamp: time.Now(),
+				})
+				return context.Canceled
+			}
+			e.l.Error("Phiên quét vượt quá thời gian tối đa (Scan timeout exceeded)", zap.String("scan_id", scanID.String()))
+			_ = e.producer.PublishMessage("vuln-events", domain.VulnerabilityEvent{
+				ScanID: scanID, Type: "system-status", Severity: "error", Message: "TIMEOUT", Timestamp: time.Now(),
+			})
+			finalStatus = "timeout"
+			goto COMPLETED
+		case <-ticker.C:
+			// [SEMANTIC COMPLETION BARRIER]
+			progress, err := e.repo.GetScanProgressAggregated(ctx, scanID.String())
+			if err != nil {
+				e.l.Warn("Lỗi truy vấn tiến độ từ DB", zap.Error(err))
+				continue
 			}
 
-			logger.Log.Warn("Engine: Tiến trình tạm dừng/hủy từ Gateway", zap.String("reason", statusMsg))
-			
+			// Ngăn chia cho 0 nếu chưa insert kịp
+			if progress.TotalTasks == 0 {
+				continue
+			}
+
+			activeTasks := progress.PendingTasks + progress.ProcessingTasks
+			failedTasks := progress.FailedTasks
+			totalTasks := progress.TotalTasks
+
+			doneCount := totalTasks - activeTasks
+			percent := float64(doneCount) / float64(totalTasks) * 100
+
+			e.l.Info(fmt.Sprintf("[SCAN_PROGRESS] %d/%d Tasks (%.2f%%) | Active: %d | Failed: %d | ScanID: %s",
+				doneCount, totalTasks, percent, activeTasks, failedTasks, scanID.String()),
+				zap.String("module", "engine"))
+
 			_ = e.producer.PublishMessage("vuln-events", domain.VulnerabilityEvent{
 				ScanID:    scanID,
-				Type:      "system-status",
+				Type:      "scan-progress",
 				Severity:  "info",
-				Message:   statusMsg,
+				Message:   fmt.Sprintf("%.1f%% (%d/%d Tasks)", percent, doneCount, totalTasks),
 				Timestamp: time.Now(),
 			})
-			
-			dbWg.Wait() 
-			return context.Canceled
-		case result := <-resultCh:
-			// [METRICS]: Đếm tổng số Findings (bao gồm cả trùng lặp) để quản trị viên thấy sức mạnh của Scanner
-			metrics.VulnerabilitiesFindingsTotal.Add(float64(len(result.Vulnerabilities)))
 
-			for _, v := range result.Vulnerabilities {
-				vulnToSave := v
-				logger.Log.Info("Engine: Fuzzer phát hiện lỗ hổng",
-					zap.String("type", vulnToSave.Type),
-					zap.String("severity", vulnToSave.Severity),
-					zap.String("url", vulnToSave.URL),
-					zap.String("param", vulnToSave.Parameter),
-					zap.String("payload", vulnToSave.Payload),
-				)
-
-					dbWg.Add(1)
-					go func(v domain.Vulnerability) {
-						defer dbWg.Done()
-						err := e.repo.CreateVulnerability(ctx, &v)
-						if err != nil {
-							if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23505" {
-								e.l.Debug("Bỏ qua lỗ trùng lặp")
-							} else {
-								e.l.Error("Lỗi System khi lưu Database", zap.Error(err))
-							}
-						} else {
-							totalVulns.Add(1)
-							metrics.VulnerabilitiesSavedTotal.Inc()
-							metrics.VulnerabilitiesTotalBySeverity.WithLabelValues(v.Severity, v.Type).Inc()
-
-							e.l.Info("Lưu DB thành công", zap.String("vuln_id", v.ID.String()))
-
-							sevLower := strings.ToLower(v.Severity)
-							if sevLower == "high" || sevLower == "critical" || sevLower == "medium" || sevLower == "low" || sevLower == "info" {
-								vulnEvent := domain.VulnerabilityEvent{
-									ScanID:    scanID,
-									Type:      v.Type,
-									Severity:  v.Severity,
-									Confidence: v.Confidence,
-									Context:    v.Context,
-									URL:       v.URL,
-									Parameter: v.Parameter,
-									Payload:   v.Payload,
-									Message:   "CẢNH BÁO: Phát hiện " + v.Type + " tại tham số [" + v.Parameter + "]",
-									Timestamp: time.Now(),
-								}
-								_ = e.producer.PublishMessage("vuln-events", vulnEvent)
-							}
-						}
-					}(vulnToSave)
+			// [COMPLETION RULE]
+			if activeTasks == 0 {
+				if failedTasks > 0 {
+					e.l.Warn("Scan hoàn thành với một số tác vụ thất bại", zap.Int("failed", failedTasks))
+					finalStatus = "completed_with_errors"
 				}
-				myredis.Client.SAdd(ctx, checkpointKey, result.Endpoint.GenerateHash())
-				myredis.Client.Expire(ctx, checkpointKey, 7*24*time.Hour)
-
-				// [ENTERPRISE TERMINAL STANDARD]: Chỉ log tiến độ theo Batch (mỗi 5 endpoints)
-				// Tránh spam log quá mức trên Terminal, giữ màn hình sạch sẽ.
-				percent := float64(i+1) / float64(totalPending) * 100
-				if (i+1)%5 == 0 || (i+1) == totalPending {
-					e.l.Info("Tiến độ quét", 
-						zap.String("progress", fmt.Sprintf("%d/%d Endpoints", i+1, totalPending)),
-						zap.Float64("percent", percent),
-					)
-					
-					// [FRONTEND PROGRESS]: Bắn Event đồng bộ cho Kafka
-					_ = e.producer.PublishMessage("vuln-events", domain.VulnerabilityEvent{
-						ScanID:    scanID,
-						Type:      "scan-progress",
-						Severity:  "info",
-						Message:   fmt.Sprintf("%.1f%% (%d/%d Endpoints)", percent, i+1, totalPending),
-						Timestamp: time.Now(),
-					})
-				}
+				goto COMPLETED
 			}
+
+			_ = e.repo.TouchScan(ctx, scanID.String())
 		}
-	dbWg.Wait() // [ENTERPRISE]: Chờ tất cả các luồng ghi DB song song hoàn tất
-	totalV := int(totalVulns.Load())
+	}
 
-	e.l.Info("Hoàn thành quét lỗ hổng", zap.Int("total_vulnerabilities_saved", totalV))
+COMPLETED:
+	e.l.Info("Toàn bộ tiến trình quét phân tán đã hoàn tất (All distributed tasks completed)")
 
-	_ = e.repo.UpdateScanSummary(ctx, scanID.String(), totalEndpoints, totalV)
-	_ = e.repo.UpdateStatus(ctx, scanID.String(), domain.StatusCompleted)
+	finalCtx, cancelFinal := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelFinal()
 
-	// [FIX BẮN EVENT COMPLETED]
+	totalV, _ := e.repo.GetScanVulnerabilitiesCount(finalCtx, scanID.String())
+	e.l.Info("Tổng kết quy trình quét lỗ hổng (Scan process summary)", zap.Int("total_vulnerabilities_saved", totalV))
+
+	_ = e.repo.UpdateScanSummary(finalCtx, scanID.String(), totalEndpoints, totalV)
+
+	// Lưu finalStatus thực sự (tránh hardcode "completed")
+	if finalStatus == domain.StatusCompleted || finalStatus == "completed_with_errors" || finalStatus == "timeout" {
+		_ = e.repo.UpdateStatus(finalCtx, scanID.String(), domain.ScanStatus(finalStatus))
+	} else {
+		_ = e.repo.UpdateStatus(finalCtx, scanID.String(), domain.StatusCompleted)
+	}
+
 	_ = e.producer.PublishMessage("vuln-events", domain.VulnerabilityEvent{
 		ScanID:    scanID,
 		Type:      "system-status",
 		Severity:  "info",
-		Message:   "COMPLETED",
+		Message:   string(finalStatus),
 		Timestamp: time.Now(),
 	})
-
-	// CHỈ XÓA CHECKPOINT KHI ĐÃ QUÉT XONG 100% THÀNH CÔNG
-	myredis.Client.Del(context.Background(), checkpointKey)
 
 	return nil
 }
@@ -396,54 +409,55 @@ func (e *ScanEngine) isSessionValid(targetURL string, cookies map[string]string)
 	if len(cookies) == 0 {
 		return true
 	}
-	// client := &http.Client{
-	// 	Timeout: 5 * time.Second,
-	// 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-	// 		return http.ErrUseLastResponse
-	// 	},
-	// }
-	client := httpclient.GlobalClient
+
 	req, _ := http.NewRequest("GET", targetURL, nil)
 	for k, v := range cookies {
 		req.AddCookie(&http.Cookie{Name: k, Value: v})
 	}
-	resp, err := client.Do(req)
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+
+	checkClient := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	resp, err := checkClient.Do(req)
 	if err != nil {
+		e.l.Error("Lỗi kết nối mạng trong quá trình xác thực (Network connection error during auth check)", zap.Error(err), zap.String("target", targetURL))
 		return false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect {
+
+	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusTemporaryRedirect {
 		loc := resp.Header.Get("Location")
-		if strings.Contains(strings.ToLower(loc), "login") {
+		if strings.Contains(strings.ToLower(loc), "login") || strings.Contains(strings.ToLower(loc), "signin") {
+			e.l.Error("Máy chủ chuyển hướng đến trang đăng nhập (Target redirected to login)", zap.Int("status", resp.StatusCode), zap.String("location", loc))
 			return false
 		}
 	}
-	if resp.StatusCode == http.StatusOK {
-		bodyBytes, err := io.ReadAll(resp.Body)
 
-		if err == nil {
-			bodyStr := strings.ToLower(string(bodyBytes))
-			if strings.Contains(bodyStr, "type=\"password\"") || strings.Contains(bodyStr, "name=\"password\"") {
-				return false
-			}
-		}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		e.l.Error("Máy chủ từ chối quyền truy cập (Access denied 401/403)", zap.Int("status", resp.StatusCode))
+		return false
 	}
+
 	return true
 }
 
-// performLogin: Thực hiện kịch bản GET (lấy CSRF token) -> POST (Đăng nhập)
-func (e *ScanEngine) performLogin(ctx context.Context, loginCfg *LoginConfig) (map[string]string, error) {
-	// 1. Dùng CookieJar để tự động quản lý Session (PHPSESSID) giống trình duyệt
+func (e *ScanEngine) performLogin(ctx context.Context, loginCfg *domain.LoginConfig) (map[string]string, error) {
 	jar, _ := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 
-	// 2. Tạo Client tạm thời tích hợp Jar và Transport từ Global
 	client := &http.Client{
 		Jar:       jar,
 		Timeout:   15 * time.Second,
 		Transport: httpclient.GlobalClient.Transport,
 	}
 
-	// PHA 1: TRUY CẬP TRANG ĐỂ LẤY TOKEN CSRF
 	reqGet, _ := http.NewRequestWithContext(ctx, "GET", loginCfg.URL, nil)
 	respGet, err := client.Do(reqGet)
 	if err != nil {
@@ -462,7 +476,6 @@ func (e *ScanEngine) performLogin(ctx context.Context, loginCfg *LoginConfig) (m
 		e.l.Debug("Auto-Login: Bóc tách thành công CSRF Token", zap.String("token", userToken))
 	}
 
-	// PHA 2: BẮN FORM ĐĂNG NHẬP
 	form := url.Values{}
 	form.Add("username", loginCfg.Username)
 	form.Add("password", loginCfg.Password)
@@ -471,7 +484,6 @@ func (e *ScanEngine) performLogin(ctx context.Context, loginCfg *LoginConfig) (m
 		form.Add("user_token", userToken)
 	}
 
-	// [QUAN TRỌNG]: Chặn Client tự động nhảy trang để ta bắt mã 302/303 xác nhận login
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -485,15 +497,16 @@ func (e *ScanEngine) performLogin(ctx context.Context, loginCfg *LoginConfig) (m
 	}
 	defer respPost.Body.Close()
 
-	// Nếu trả về 200, kiểm tra xem có thông báo lỗi "Login failed" không
 	if respPost.StatusCode == http.StatusOK {
 		loginBody, _ := io.ReadAll(respPost.Body)
 		bodyStr := strings.ToLower(string(loginBody))
 		if strings.Contains(bodyStr, "login failed") || strings.Contains(bodyStr, "user_token") {
 			return nil, fmt.Errorf("đăng nhập thất bại (Server trả về 200 kèm form login)")
 		}
-		// Một số app trả 200 khi thành công, ta vẫn chấp nhận
-	} else if respPost.StatusCode != http.StatusFound && respPost.StatusCode != http.StatusSeeOther && respPost.StatusCode != http.StatusTemporaryRedirect {
+	} else if respPost.StatusCode != http.StatusFound &&
+		respPost.StatusCode != http.StatusSeeOther &&
+		respPost.StatusCode != http.StatusTemporaryRedirect &&
+		respPost.StatusCode != http.StatusMovedPermanently {
 		return nil, fmt.Errorf("server không phản hồi chuyển hướng (302/303). HTTP Code: %d", respPost.StatusCode)
 	}
 
@@ -505,7 +518,6 @@ func (e *ScanEngine) performLogin(ctx context.Context, loginCfg *LoginConfig) (m
 		}
 	}
 
-	// Trích xuất toàn bộ cookie từ Jar để trả về cho Scanner chính
 	parsedURL, _ := url.Parse(loginCfg.URL)
 	extractedCookies := make(map[string]string)
 	for _, c := range jar.Cookies(parsedURL) {

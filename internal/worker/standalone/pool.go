@@ -1,4 +1,4 @@
-package pool
+package standalone
 
 import (
 	"context"
@@ -20,6 +20,7 @@ import (
 
 var GlobalPool *WorkerPool
 var headerChecked sync.Map // [ENTERPRISE FIX]: Trí nhớ của Worker để không quét Header trùng lặp
+var numericRegex = regexp.MustCompile(`^\d+$`)
 
 type Job struct {
 	ScanID       uuid.UUID
@@ -74,11 +75,11 @@ func (p *WorkerPool) start() {
 	}
 	logger.Log.Info("Global Worker Pool đã khởi động", zap.Int("workers", p.numWorkers))
 }
+
 func (p *WorkerPool) worker() {
 	defer p.wg.Done()
 
 	for job := range p.jobCh {
-		// [BẢN VÁ TỐI HẬU 1]: Nếu có lệnh Ctrl+C, vứt bỏ Job ngay lập tức (Xả ống nước)
 		if job.Ctx.Err() != nil {
 			select {
 			case job.ResultCh <- Result{Endpoint: job.Endpoint, TargetURL: job.Endpoint.URL}:
@@ -88,15 +89,10 @@ func (p *WorkerPool) worker() {
 			continue
 		}
 
-		// [CHỐT CHẶN DEADLOCK 2]: Bọc recover() riêng cho TỪNG Job
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
 					logger.Log.Error("Worker: Job bị crash, tự động phục hồi để tránh treo Engine", zap.Any("reason", r), zap.String("url", job.Endpoint.URL))
-
-					// [FIX TẮT MÁY (GRACEFUL SHUTDOWN)]: Gửi kết quả an toàn, không gây tắc nghẽn (Non-Blocking Send)
-					// Nếu Engine đã hủy (context Done) hoặc kênh ResultCh đầy/không ai nghe, thoát ngay lập tức để không bị kẹt.
-					// CỰC KỲ QUAN TRỌNG: Trả về kết quả rỗng để giải phóng Engine đang đứng chờ
 					select {
 					case <-job.Ctx.Done():
 					case job.ResultCh <- Result{
@@ -114,17 +110,12 @@ func (p *WorkerPool) worker() {
 			if err == nil {
 				shouldCheck := true
 				if job.DeduplicateHeaders {
-					// [SMART ZONE LOGIC]: Tránh quét lặp nhưng không bỏ sót module
-					// Mặc định lấy 2 segment đầu của path (VD: /benchmark/sqli-01)
-					// Bỏ qua các segment là ID số (VD: /product/123 -> /product)
 					trimmed := strings.Trim(u.Path, "/")
 					parts := strings.Split(trimmed, "/")
 					zoneParts := []string{}
-					
-					numericRegex := regexp.MustCompile(`^\d+$`)
 					depth := job.HeaderZoneDepth
 					if depth <= 0 {
-						depth = 2 // Default for Benchmark
+						depth = 2
 					}
 					
 					for _, part := range parts {
@@ -159,25 +150,27 @@ func (p *WorkerPool) worker() {
 				}
 			}
 
-			// [REFACTOR] Use ScanOptions for cleaner signatures
+			if job.InfoRule != nil {
+				infoVulns := scanner.CheckInformationDisclosure(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.InfoRule, job.Limiter, logger.Log.Named("scanner.info"))
+				allVulns = append(allVulns, infoVulns...)
+			}
+
 			opts := scanner.ScanOptions{
 				Strategy:              job.FuzzStrategy,
 				MaxPayloads:           job.MaxPayloads,
 				DifferentialThreshold: job.DifferentialThreshold,
 			}
 
-			// 1. Quét SQL Injection
-			sqliVulns := scanner.CheckSQLInjection(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.SqliRule, opts, job.Limiter, logger.Log.Named("scanner.sqli"))
-			if len(sqliVulns) > 0 {
-				logger.Log.Info("Worker: Tìm thấy lỗi SQLi", zap.String("url", job.Endpoint.URL), zap.Int("count", len(sqliVulns)))
-				allVulns = append(allVulns, sqliVulns...)
-			}
-
-			// 2. Quét XSS
 			xssVulns := scanner.CheckXSS(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.XssRule, opts, job.Limiter, logger.Log.Named("scanner.xss"))
 			if len(xssVulns) > 0 {
 				logger.Log.Info("Worker: Tìm thấy lỗi XSS", zap.String("url", job.Endpoint.URL), zap.Int("count", len(xssVulns)))
 				allVulns = append(allVulns, xssVulns...)
+			}
+
+			sqliVulns := scanner.CheckSQLInjection(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.SqliRule, opts, job.Limiter, logger.Log.Named("scanner.sqli"))
+			if len(sqliVulns) > 0 {
+				logger.Log.Info("Worker: Tìm thấy lỗi SQLi", zap.String("url", job.Endpoint.URL), zap.Int("count", len(sqliVulns)))
+				allVulns = append(allVulns, sqliVulns...)
 			}
 
 			if job.SqliTimeRule != nil {
@@ -185,13 +178,6 @@ func (p *WorkerPool) worker() {
 				allVulns = append(allVulns, timeVulns...)
 			}
 
-			if job.InfoRule != nil {
-				infoVulns := scanner.CheckInformationDisclosure(job.Ctx, job.Endpoint, job.ScanID, job.Cookies, job.InfoRule, job.Limiter, logger.Log.Named("scanner.info"))
-				allVulns = append(allVulns, infoVulns...)
-			}
-
-			// [FIX TẮT MÁY (GRACEFUL SHUTDOWN)]: Gửi kết quả thường quy an toàn (Non-Blocking Send)
-			// [FIX TẮT MÁY (GRACEFUL SHUTDOWN)]: Gửi kết quả thường quy an toàn
 			select {
 			case <-job.Ctx.Done():
 				logger.Log.Debug("Worker: Bỏ qua kết quả do Job đã bị hủy", zap.String("scan_id", job.ScanID.String()))
@@ -203,9 +189,10 @@ func (p *WorkerPool) worker() {
 			}
 
 			metrics.WorkerJobsProcessed.Inc()
-		}() // Kết thúc hàm ẩn danh
+		}()
 	}
 }
+
 func (p *WorkerPool) AddJob(job Job) {
 	p.jobCh <- job
 }
@@ -215,7 +202,6 @@ func (p *WorkerPool) Stop() {
 	p.wg.Wait()
 }
 
-// CleanUpScan dọn dẹp bộ nhớ đệm Passive Scan của một phiên quét
 func CleanUpScan(scanID string) {
 	headerChecked.Range(func(key, value interface{}) bool {
 		keyStr, ok := key.(string)

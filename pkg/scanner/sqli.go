@@ -19,7 +19,6 @@ import (
 	"github.com/dongockien/web-security-scanner/pkg/util"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
-	"golang.org/x/time/rate"
 )
 
 type SQLiContext struct {
@@ -30,12 +29,14 @@ type SQLiContext struct {
 }
 
 // detectSQLiContext xác định kiểu dữ liệu của tham số và thực hiện Probe để phát hiện lỗi sớm
-func detectSQLiContext(ctx context.Context, client *http.Client, req *http.Request, limiter *rate.Limiter, signatures []string, val string) SQLiContext {
+func detectSQLiContext(ctx context.Context, client *http.Client, req *http.Request, limiter Limiter, signatures []string, val string) SQLiContext {
 	res := SQLiContext{Type: "string", Database: "unknown", VulnerableByProbe: false}
 
 	// 1. Xác định Numeric/String dựa trên giá trị gốc
 	isNumeric := true
-	if val == "" { isNumeric = false }
+	if val == "" {
+		isNumeric = false
+	}
 	for _, c := range val {
 		if c < '0' || c > '9' {
 			isNumeric = false
@@ -57,7 +58,7 @@ func detectSQLiContext(ctx context.Context, client *http.Client, req *http.Reque
 			if strings.Contains(bodyStr, strings.ToLower(sig)) {
 				res.VulnerableByProbe = true
 				res.ProbeEvidence = sig
-				
+
 				// Infer Database
 				lowerSig := strings.ToLower(sig)
 				if strings.Contains(lowerSig, "mysql") || strings.Contains(lowerSig, "mariadb") {
@@ -82,12 +83,9 @@ func detectSQLiContext(ctx context.Context, client *http.Client, req *http.Reque
 // generateSmartSQLiPayloads tạo danh sách payload tối ưu nhất cho SQLi (Layer 2.3+)
 func generateSmartSQLiPayloads(sqliCtx SQLiContext, rawPayloads []string, maxCount int, encoders []string) []string {
 	var smart []string
-	
-	// [FEATURE] Apply Pipeline Encoders from Rule
-	processedPayloads := make([]string, len(rawPayloads))
-	for i, p := range rawPayloads {
-		processedPayloads[i] = ApplyEncoders(p, encoders)
-	}
+
+	// [FEATURE] Payloads thô (RAW) từ Rule - KHÔNG áp dụng Encoder ở đây
+	processedPayloads := rawPayloads
 
 	// 1. Thêm các payloads "đặc sản" dựa trên Database đã detect
 	switch sqliCtx.Database {
@@ -111,22 +109,24 @@ func generateSmartSQLiPayloads(sqliCtx SQLiContext, rawPayloads []string, maxCou
 		smart = append(smart, "' OR '1'='1", "'' OR '1'='1", "' AND '1'='2")
 	}
 
-	// 3. Kết hợp logic maxCount (Capped at 20 to avoid overload)
-	limit := 4
-	if maxCount > 5 {
-		limit = maxCount
-		if limit > 20 { limit = 20 }
-	}
+	// [CHẾ ĐỘ ENTERPRISE]: Đã được Engine tính toán sẵn, Scanner không cần check logic 0 hay 100 nữa
+	limit := maxCount
 
 	count := 0
 	for _, p := range processedPayloads {
-		if count >= limit { break }
-		
+		if count >= limit {
+			break
+		}
+
 		match := false
 		if sqliCtx.Type == "numeric" {
-			if !strings.Contains(p, "'") && !strings.Contains(p, "\"") { match = true }
+			if !strings.Contains(p, "'") && !strings.Contains(p, "\"") {
+				match = true
+			}
 		} else {
-			if strings.Contains(p, "'") || strings.Contains(p, "\"") { match = true }
+			if strings.Contains(p, "'") || strings.Contains(p, "\"") {
+				match = true
+			}
 		}
 
 		if match {
@@ -134,16 +134,13 @@ func generateSmartSQLiPayloads(sqliCtx SQLiContext, rawPayloads []string, maxCou
 			count++
 		}
 	}
-	
+
 	return smart
 }
 
 // customPayloadEncodeSQLi mã hóa chuẩn HTTP nhưng vẫn đảm bảo tính tương thích cao (2-in-1)
-func customPayloadEncodeSQLi(payload string) string {
-	return url.QueryEscape(payload)
-}
 
-func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, opts ScanOptions, limiter *rate.Limiter, l *zap.Logger) []domain.Vulnerability {
+func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, opts ScanOptions, limiter Limiter, l *zap.Logger) []domain.Vulnerability {
 	var vulns []domain.Vulnerability
 	var mu sync.Mutex
 	headerTargets := []string{"User-Agent", "Referer", "X-Forwarded-For", "X-Client-IP", "X-Real-IP"}
@@ -192,8 +189,8 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 
 	baseReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
 	if baseReq != nil {
-		setupSQLiRequest(baseReq, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u)
-		
+		setupSQLiRequest(baseReq, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u, "", nil)
+
 		startBase := time.Now()
 		respB, errB := doRequestWithRetry(ctx, client, baseReq, limiter)
 		baselineDuration = time.Since(startBase)
@@ -204,12 +201,12 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 			baselineBodyLen = len(bBytes)
 			respB.Body.Close()
 		} else {
-			l.Warn("SQLi Baseline FAILED", zap.String("url", baseURL), zap.Error(errB))
+			l.Warn("Lỗi thiết lập mốc cơ sở (SQLi Baseline FAILED)", zap.String("url", baseURL), zap.Error(errB))
 		}
 	}
 
 	if baselineStatusCode != 200 {
-		l.Warn("SQLi skipping endpoint due to non-200 baseline", zap.String("url", baseURL), zap.Int("status", baselineStatusCode))
+		l.Warn("Bỏ qua kiểm thử điểm cuối do mốc cơ sở không phản hồi 200 (SQLi skipping endpoint due to non-200 baseline)", zap.String("url", baseURL), zap.Int("status", baselineStatusCode))
 		return vulns
 	}
 
@@ -244,11 +241,19 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 				pValues.Set(k, v[0])
 			}
 		}
-		setupSQLiRequest(probeReq, ep.Method, pValues, ep.PayloadFormat, allCookies, u)
+		setupSQLiRequest(probeReq, ep.Method, pValues, ep.PayloadFormat, allCookies, u, paramName, rule.Encoders)
 		sqliCtx := detectSQLiContext(ctx, client, probeReq, limiter, rule.Signatures, origVal)
 
 		// [LAYER 2.1: SMART PAYLOAD GENERATION]
-		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, opts.MaxPayloads, rule.Encoders)
+		limitPayloads := opts.MaxPayloads
+		if !sqliCtx.VulnerableByProbe {
+			maxSqliSafe := opts.MaxSqliSafeCapping
+			if maxSqliSafe <= 0 {
+				maxSqliSafe = 10
+			}
+			limitPayloads = maxSqliSafe
+		}
+		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, limitPayloads, rule.Encoders)
 
 		for _, pLoad := range activePayloads {
 			if ctx.Err() != nil {
@@ -287,7 +292,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 							currentFuzz.Set(k, v[0])
 						}
 					}
-					setupSQLiRequest(req, ep.Method, currentFuzz, ep.PayloadFormat, allCookies, u)
+					setupSQLiRequest(req, ep.Method, currentFuzz, ep.PayloadFormat, allCookies, u, pName, rule.Encoders)
 
 					start := time.Now()
 					resp, err := doRequestWithRetry(ctx, client, req, limiter)
@@ -323,10 +328,74 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 					}
 
 					// 2. Time-based Blind (Medium-High Confidence)
-					if !isVuln && duration >= (baselineDuration + 5*time.Second) {
-						isVuln = true
-						confidence = 0.90
-						evidence = fmt.Sprintf("[Confidence: 0.90] Time-based SQLi (took %v, baseline %v)", duration, baselineDuration)
+					if !isVuln {
+						// --- [XÁC MINH ĐỘNG (DYNAMIC MULTI-PASS)] ---
+						expectedDelay := 5 * time.Second
+						suspectThreshold := baselineDuration + expectedDelay - 1*time.Second
+
+						if duration >= suspectThreshold {
+							l.Debug("Nghi vấn độ trễ thời gian (Pass 1 Suspect), đang xác minh...", zap.String("param", pName))
+
+							// [PASS 2: REQUEST SẠCH]
+							vReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+							vFuzz := url.Values{}
+							for k, v := range fuzzTargets {
+								if k == pName {
+									vFuzz.Set(k, paramValues[0]) // Dùng giá trị gốc
+								} else {
+									vFuzz.Set(k, v[0])
+								}
+							}
+							setupSQLiRequest(vReq, ep.Method, vFuzz, ep.PayloadFormat, allCookies, u, pName, nil)
+
+							vStart := time.Now()
+							_, vErr := doRequestWithRetry(ctx, client, vReq, limiter)
+							cleanDuration := time.Since(vStart)
+
+							if vErr == nil {
+								// Nếu request sạch cũng mất nhiều thời gian -> Server Lag
+								if cleanDuration >= suspectThreshold {
+									l.Debug("[FP_PREVENTION] SQLi Suspect rejected: Global server lag detected",
+										zap.String("url", ep.URL),
+										zap.Duration("clean_dur", cleanDuration))
+								} else {
+									// [PASS 3: XÁC NHẬN CHÉO]
+									longPayload := strings.Replace(payload, "5", "10", 1)
+									longPayload = strings.Replace(longPayload, "5000000", "10000000", 1)
+
+									longReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+									lFuzz := url.Values{}
+									for k, v := range fuzzTargets {
+										if k == pName {
+											lFuzz.Set(k, longPayload)
+										} else {
+											lFuzz.Set(k, v[0])
+										}
+									}
+									setupSQLiRequest(longReq, ep.Method, lFuzz, ep.PayloadFormat, allCookies, u, pName, rule.Encoders)
+
+									lStart := time.Now()
+									_, lErr := doRequestWithRetry(ctx, client, longReq, limiter)
+									longDuration := time.Since(lStart)
+
+									if lErr == nil {
+										expectedLongDelay := 10 * time.Second
+										confirmThreshold := cleanDuration + expectedLongDelay - 1*time.Second
+
+										if longDuration >= confirmThreshold {
+											isVuln = true
+											confidence = 1.0
+											evidence = fmt.Sprintf("Payload: %s | Evidence: [Verified] Dynamic Multi-pass (Clean: %v, Sleep5: %v, Sleep10: %v)", payload, cleanDuration, duration, longDuration)
+										} else {
+											l.Debug("[FP_PREVENTION] SQLi Suspect rejected: Time-ratio mismatch (Jitter)",
+												zap.String("url", ep.URL),
+												zap.Duration("clean_dur", cleanDuration),
+												zap.Duration("long_dur", longDuration))
+										}
+									}
+								}
+							}
+						}
 					}
 
 					// 3. Differential Analysis (Medium Confidence)
@@ -334,8 +403,10 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 						diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
 						// DYNAMIC THRESHOLD: Nếu body cực nhỏ, ta vẫn dùng tỉ lệ threshold nhưng tối thiểu 5 bytes hoặc 10%
 						minDelta := 10.0
-						if opts.DifferentialThreshold < 0.05 { minDelta = 5.0 }
-						
+						if opts.DifferentialThreshold < 0.05 {
+							minDelta = 5.0
+						}
+
 						if diff > float64(baselineBodyLen)*opts.DifferentialThreshold || (baselineBodyLen < 200 && diff > minDelta) {
 							isVuln = true
 							confidence = 0.80
@@ -350,20 +421,22 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 							bestVulns[pName] = &bestVuln{
 								confidence: confidence,
 								vuln: domain.Vulnerability{
-									ID:        uuid.New(),
-									ScanID:    scanID,
-									Type:      "SQL Injection",
-									Severity:  rule.Severity,
+									ID:         uuid.New(),
+									ScanID:     scanID,
+									Type:       rule.Type,
+									Severity:   rule.Severity,
 									Confidence: confidence,
 									Context:    sqliCtx.Database,
-									URL:       ep.URL,
-									Parameter: pName,
-									Payload:   payload,
-									Evidence:  evidence,
-									CreatedAt: time.Now(),
+									URL:        ep.URL,
+									Parameter:  pName,
+									Payload:    payload,
+									Evidence:   evidence,
+									CreatedAt:  time.Now(),
 								},
 							}
-							l.Info("⚠️ SQLi UPDATED/FOUND with best confidence", zap.String("param", pName), zap.Float64("conf", confidence))
+							l.Info(fmt.Sprintf("[VULN_FOUND] SQL Injection | Confidence: %.2f | Param: %s", confidence, pName),
+								zap.String("url", ep.URL),
+								zap.String("scan_id", scanID.String()))
 						}
 						mu.Unlock()
 					}
@@ -387,10 +460,14 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 				fuzzCookies[k] = v
 			}
 		}
-		setupSQLiRequest(probeReq, ep.Method, fuzzTargets, ep.PayloadFormat, fuzzCookies, u)
+		setupSQLiRequest(probeReq, ep.Method, fuzzTargets, ep.PayloadFormat, fuzzCookies, u, "", nil)
 		sqliCtx := detectSQLiContext(ctx, client, probeReq, limiter, rule.Signatures, cookieValue)
 
-		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, opts.MaxPayloads, rule.Encoders)
+		maxSecondary := opts.MaxSecondaryCapping
+		if maxSecondary <= 0 {
+			maxSecondary = 5
+		}
+		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, maxSecondary, rule.Encoders)
 
 		for _, pLoad := range activePayloads {
 			if ctx.Err() != nil {
@@ -425,7 +502,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 						fuzzCookies[k] = v
 					}
 					fuzzCookies[cName] = finalValue
-					setupSQLiRequest(req, ep.Method, fuzzTargets, ep.PayloadFormat, fuzzCookies, u)
+					setupSQLiRequest(req, ep.Method, fuzzTargets, ep.PayloadFormat, fuzzCookies, u, "", nil)
 
 					startTime := time.Now()
 					resp, err := doRequestWithRetry(ctx, client, req, limiter)
@@ -459,7 +536,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 					}
 
 					// Time-based check for Cookie
-					if !isVuln && duration >= (baselineDuration + 5*time.Second) {
+					if !isVuln && duration >= (baselineDuration+5*time.Second) {
 						isVuln = true
 						confidence = 0.90
 						evidence = fmt.Sprintf("[Confidence: 0.90] Time-based SQLi via Cookie (took %v, baseline %v)", duration, baselineDuration)
@@ -469,15 +546,17 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 					if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 {
 						diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
 						minDelta := 10.0
-						if opts.DifferentialThreshold < 0.05 { minDelta = 5.0 }
-						
+						if opts.DifferentialThreshold < 0.05 {
+							minDelta = 5.0
+						}
+
 						if diff > float64(baselineBodyLen)*opts.DifferentialThreshold || (baselineBodyLen < 200 && diff > minDelta) {
 							isVuln = true
 							confidence = 0.80
 							evidence = fmt.Sprintf("[Confidence: 0.80] Differential Anomaly Detected via Cookie")
 						}
 					}
-					
+
 					if isVuln {
 						mu.Lock()
 						key := cName + "_cookie"
@@ -505,13 +584,17 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 		if ctx.Err() != nil {
 			goto WaitAndReturn
 		}
-		
+
 		probeReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-		setupSQLiRequest(probeReq, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u)
+		setupSQLiRequest(probeReq, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u, "", nil)
 		probeReq.Header.Set(hName, "'\"")
 		sqliCtx := detectSQLiContext(ctx, client, probeReq, limiter, rule.Signatures, "SafeText")
 
-		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, opts.MaxPayloads, rule.Encoders)
+		maxSecondary := opts.MaxSecondaryCapping
+		if maxSecondary <= 0 {
+			maxSecondary = 5
+		}
+		activePayloads := generateSmartSQLiPayloads(sqliCtx, rule.Payloads, maxSecondary, rule.Encoders)
 
 		for _, pLoad := range activePayloads {
 			if ctx.Err() != nil {
@@ -541,7 +624,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 					defer func() { <-sem }()
 
 					req, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-					setupSQLiRequest(req, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u)
+					setupSQLiRequest(req, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u, hName, rule.Encoders)
 					req.Header.Set(hName, finalValue)
 
 					startTime := time.Now()
@@ -576,7 +659,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 					}
 
 					// Time-based check for Header
-					if !isVuln && duration >= (baselineDuration + 5*time.Second) {
+					if !isVuln && duration >= (baselineDuration+5*time.Second) {
 						isVuln = true
 						confidence = 0.90
 						evidence = fmt.Sprintf("[Confidence: 0.90] Time-based SQLi via Header (took %v, baseline %v)", duration, baselineDuration)
@@ -586,8 +669,10 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 					if !isVuln && resp.StatusCode == 200 && baselineBodyLen > 0 {
 						diff := math.Abs(float64(len(bodyStr) - baselineBodyLen))
 						minDelta := 10.0
-						if opts.DifferentialThreshold < 0.05 { minDelta = 5.0 }
-						
+						if opts.DifferentialThreshold < 0.05 {
+							minDelta = 5.0
+						}
+
 						if diff > float64(baselineBodyLen)*opts.DifferentialThreshold || (baselineBodyLen < 200 && diff > minDelta) {
 							isVuln = true
 							confidence = 0.80
@@ -616,7 +701,7 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 			}
 		}
 	}
- WaitAndReturn:
+WaitAndReturn:
 	wg.Wait()
 	// CHUYỂN ĐỔI TỪ MAP SANG SLICE ĐỂ TRẢ VỀ
 	for _, bv := range bestVulns {
@@ -625,44 +710,57 @@ func CheckSQLInjection(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID
 	return vulns
 }
 
-func setupSQLiRequest(req *http.Request, method string, params url.Values, format string, cookies map[string]string, u *url.URL) {
+func setupSQLiRequest(req *http.Request, method string, params url.Values, format string, cookies map[string]string, u *url.URL, pName string, encoders []string) {
 	req.Header.Set("User-Agent", util.GetRandomUserAgent())
 	req.Header.Set("Connection", "close")
 	req.Header.Set("Referer", u.String())
 	req.Header.Set("Origin", u.Scheme+"://"+u.Host)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
+	// [BẢN VÁ]: Ép Go gửi Cookie Raw để không bị mất Session khi Payload có ký tự đặc biệt (như dấu ngoặc kép)
+	// Tránh lỗi "net/http: invalid byte '\"' in Cookie.Value; dropping invalid bytes"
 	var cookieParts []string
 	for k, v := range cookies {
-		cookieParts = append(cookieParts, k+"="+v)
+		cookieParts = append(cookieParts, fmt.Sprintf("%s=%s", k, v))
 	}
 	if len(cookieParts) > 0 {
 		req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
 	}
 
-	if strings.ToUpper(method) == "GET" {
-		var parts []string
-		for k, v := range params {
-			parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeSQLi(v[0]))
+	// [BẢN VÁ BENCHMARK]: Chuẩn hóa việc Fuzz bằng cách sử dụng chính url.Values để mã hóa,
+	// tránh việc nối chuỗi QueryEscape chay làm biến dạng payload.
+	finalParams := url.Values{}
+	for k, v := range params {
+		if len(v) == 0 {
+			continue
 		}
-		req.URL.RawQuery = strings.Join(parts, "&")
+		if k == pName {
+			fuzzedValue := ApplyEncoders(v[0], encoders)
+			finalParams.Set(k, fuzzedValue)
+		} else {
+			finalParams.Set(k, v[0])
+		}
+	}
+
+	if strings.ToUpper(method) == "GET" {
+		req.URL.RawQuery = finalParams.Encode()
 	} else {
 		if format == domain.FormatJSON {
-			m := make(map[string]string)
-			for k, v := range params {
+			m := make(map[string]interface{})
+			for k, v := range finalParams {
 				m[k] = v[0]
 			}
-			b, _ := json.Marshal(m)
-			req.Body = io.NopCloser(bytes.NewReader(b))
-			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
-			req.ContentLength = int64(len(b))
+			buffer := new(bytes.Buffer)
+			encoder := json.NewEncoder(buffer)
+			encoder.SetEscapeHTML(false)
+			_ = encoder.Encode(m)
+
+			req.Body = io.NopCloser(bytes.NewReader(buffer.Bytes()))
+			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(buffer.Bytes())), nil }
+			req.ContentLength = int64(buffer.Len())
 			req.Header.Set("Content-Type", "application/json")
 		} else {
-			var parts []string
-			for k, v := range params {
-				parts = append(parts, url.QueryEscape(k)+"="+customPayloadEncodeSQLi(v[0]))
-			}
-			bodyStr := strings.Join(parts, "&")
+			bodyStr := finalParams.Encode()
 			req.Body = io.NopCloser(strings.NewReader(bodyStr))
 			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(bodyStr)), nil }
 			req.ContentLength = int64(len(bodyStr))

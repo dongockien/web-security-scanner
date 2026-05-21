@@ -4,17 +4,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
-	"os"
 	"strings"
 )
 
 // ScanRule dùng chung cho SQLi và XSS
 type ScanRule struct {
-	Name       string            `json:"name"`
-	Type       string            `json:"type"`
-	CWE        string            `json:"cwe"`
-	Severity   string            `json:"severity"`
-	Payloads   []string          `json:"payloads"`
+	Name         string            `json:"name"`
+	Type         string            `json:"type"`
+	CWE          string            `json:"cwe"`
+	Severity     string            `json:"severity"`
+	Payloads     []string          `json:"payloads"`
 	Signatures   []string          `json:"signatures"`
 	FuzzParams   map[string]string `json:"fuzz_params"`
 	Encoders     []string          `json:"encoders"`
@@ -26,13 +25,15 @@ type ScanOptions struct {
 	Strategy              string
 	MaxPayloads           int
 	DifferentialThreshold float64
+	MaxXssSafeCapping     int
+	MaxSqliSafeCapping    int
+	MaxSecondaryCapping   int
 }
 
 // ApplyEncoders xử lý pipeline mã hóa linh hoạt dựa trên cấu hình JSON
 func ApplyEncoders(payload string, encoders []string) string {
 	if len(encoders) == 0 {
-		// Mặc định an toàn nhất là url_encode
-		encoders = []string{"url_encode"}
+		return payload
 	}
 
 	result := payload
@@ -77,22 +78,14 @@ type HeaderRule struct {
 	Checks   map[string]HeaderCheck `json:"checks"`
 }
 
-func LoadRuleFromFile(filepath string) (*ScanRule, error) {
-	file, err := os.ReadFile(filepath)
-	if err != nil {
-		return nil, err
-	}
+func LoadRuleFromBytes(data []byte) (*ScanRule, error) {
 	var rule ScanRule
-	err = json.Unmarshal(file, &rule)
+	err := json.Unmarshal(data, &rule)
 	return &rule, err
 }
 
-func LoadHeaderRuleFromFile(filepath string) (*HeaderRule, error) {
-	file, err := os.ReadFile(filepath)
-	if err != nil {
-		return nil, err
-	}
+func LoadHeaderRuleFromBytes(data []byte) (*HeaderRule, error) {
 	var rule HeaderRule
-	err = json.Unmarshal(file, &rule)
+	err := json.Unmarshal(data, &rule)
 	return &rule, err
 }

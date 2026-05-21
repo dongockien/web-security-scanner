@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -49,10 +50,12 @@ func (s *scanService) CreateScan(ctx context.Context, userID uuid.UUID, targetUR
 
 	// Đóng gói logic Push Kafka thành một hàm Task độc lập
 	kafkaTask := func() error {
+		var cfg domain.ScanConfig
+		_ = json.Unmarshal([]byte(scan.Config), &cfg)
 		event := domain.ScanJobEvent{
 			ScanID:    scan.ID,
 			TargetURL: scan.TargetURL,
-			Config:    scan.Config,
+			Config:    cfg,
 			CreatedAt: scan.CreatedAt,
 		}
 
@@ -176,10 +179,12 @@ func (s *scanService) ResumeScan(ctx context.Context, userID uuid.UUID, id strin
 	}
 
 	// 3. Tái nạp Job vào Kafka để Worker hốt lại
+	var cfg domain.ScanConfig
+	_ = json.Unmarshal([]byte(scan.Config), &cfg)
 	event := domain.ScanJobEvent{
 		ScanID:    scan.ID,
 		TargetURL: scan.TargetURL,
-		Config:    scan.Config,
+		Config:    cfg,
 		CreatedAt: time.Now(), // Reset thời gian gửi để Kafka ưu tiên xử lý
 	}
 
@@ -191,4 +196,3 @@ func (s *scanService) ResumeScan(ctx context.Context, userID uuid.UUID, id strin
 	logger.Log.Info("Gateway: Đã phát lệnh RESUME thành công qua Kafka", zap.String("scan_id", id))
 	return nil
 }
-

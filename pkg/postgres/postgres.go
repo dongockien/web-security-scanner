@@ -24,8 +24,9 @@ func NewDB(cfg *config.Config) (*sqlx.DB, error) {
 		return nil, fmt.Errorf("Không thể kết nối database: %w", err)
 	}
 
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(25)
+	// Giới hạn kết nối để tránh lỗi "too many clients" khi chạy nhiều Worker
+	db.SetMaxOpenConns(15)
+	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(5 * time.Minute)
 	db.SetConnMaxIdleTime(5 * time.Minute)
 

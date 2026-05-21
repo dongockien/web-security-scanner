@@ -1,4 +1,4 @@
-package metrics
+﻿package metrics
 
 import (
 	"github.com/prometheus/client_golang/prometheus"
@@ -40,4 +40,16 @@ var (
 		Name: "scanner_vulnerabilities_by_severity_total",
 		Help: "Phân loại lỗ hổng duy nhất theo Mức độ và Loại",
 	}, []string{"severity", "type"})
+
+	// 3. Metrics cho Engine & Reliability (Phase 4)
+	FencingConflictsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "dast_fencing_conflicts_total",
+		Help: "Tổng số lần Task Claim bị từ chối do lease conflict",
+	})
+
+	OutboxPublishRetriesTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "dast_outbox_publish_retries_total",
+		Help: "Tổng số lần Outbox Worker phải retry publish Kafka",
+	})
 )
+
