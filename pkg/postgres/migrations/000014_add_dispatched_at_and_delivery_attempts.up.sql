@@ -1,0 +1,2 @@
+ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP;
+ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS delivery_attempts INT DEFAULT 0;

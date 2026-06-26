@@ -1,24 +1,17 @@
 package executor
 
 import (
-	"context"
-
 	"github.com/dongockien/web-security-scanner/internal/core/domain"
 	"github.com/dongockien/web-security-scanner/pkg/config"
 	"github.com/dongockien/web-security-scanner/pkg/logger"
 	"github.com/dongockien/web-security-scanner/pkg/scanner"
 	"github.com/dongockien/web-security-scanner/rules"
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
 // ScanExecutor defines the contract for executing raw fuzzing vulnerability scans.
 type ScanExecutor interface {
-	CheckHeaders(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string) []domain.Vulnerability
-	CheckInfoLeak(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string, limiter scanner.Limiter, l *zap.Logger) []domain.Vulnerability
-	CheckXSS(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string, opts scanner.ScanOptions, limiter scanner.Limiter, l *zap.Logger) []domain.Vulnerability
-	CheckSQLi(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string, opts scanner.ScanOptions, limiter scanner.Limiter, l *zap.Logger) []domain.Vulnerability
-	CheckSQLiTime(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string, opts scanner.ScanOptions, limiter scanner.Limiter, l *zap.Logger) []domain.Vulnerability
+	GetModules(workload domain.WorkloadType) []ScannerModule
 }
 
 type scannerExecutor struct {
@@ -81,37 +74,23 @@ func NewScanExecutor(cfg *config.Config) (ScanExecutor, error) {
 	}, nil
 }
 
-func (e *scannerExecutor) CheckHeaders(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string) []domain.Vulnerability {
-	if e.headerRule == nil {
-		return nil
+func (e *scannerExecutor) GetModules(workload domain.WorkloadType) []ScannerModule {
+	switch workload {
+	case domain.PassiveWorkload:
+		return []ScannerModule{
+			&headersModule{rule: e.headerRule},
+			&infoLeakModule{rule: e.infoRule},
+		}
+	case domain.ActiveFastWorkload:
+		return []ScannerModule{
+			&xssModule{rule: e.xssRule},
+			&sqliModule{rule: e.sqliRule},
+		}
+	case domain.ActiveSlowWorkload:
+		return []ScannerModule{
+			&sqliTimeModule{rule: e.sqliTimeRule},
+		}
+	default:
+		return []ScannerModule{}
 	}
-	return scanner.CheckSecurityHeaders(ctx, endpoint, scanID, cookies, e.headerRule)
-}
-
-func (e *scannerExecutor) CheckInfoLeak(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string, limiter scanner.Limiter, l *zap.Logger) []domain.Vulnerability {
-	if e.infoRule == nil {
-		return nil
-	}
-	return scanner.CheckInformationDisclosure(ctx, endpoint, scanID, cookies, e.infoRule, limiter, l)
-}
-
-func (e *scannerExecutor) CheckXSS(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string, opts scanner.ScanOptions, limiter scanner.Limiter, l *zap.Logger) []domain.Vulnerability {
-	if e.xssRule == nil {
-		return nil
-	}
-	return scanner.CheckXSS(ctx, endpoint, scanID, cookies, e.xssRule, opts, limiter, l)
-}
-
-func (e *scannerExecutor) CheckSQLi(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string, opts scanner.ScanOptions, limiter scanner.Limiter, l *zap.Logger) []domain.Vulnerability {
-	if e.sqliRule == nil {
-		return nil
-	}
-	return scanner.CheckSQLInjection(ctx, endpoint, scanID, cookies, e.sqliRule, opts, limiter, l)
-}
-
-func (e *scannerExecutor) CheckSQLiTime(ctx context.Context, endpoint domain.Endpoint, scanID uuid.UUID, cookies map[string]string, opts scanner.ScanOptions, limiter scanner.Limiter, l *zap.Logger) []domain.Vulnerability {
-	if e.sqliTimeRule == nil {
-		return nil
-	}
-	return scanner.CheckSQLInjection(ctx, endpoint, scanID, cookies, e.sqliTimeRule, opts, limiter, l)
 }

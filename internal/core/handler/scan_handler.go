@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 
+	"github.com/dongockien/web-security-scanner/internal/core/domain"
 	"github.com/dongockien/web-security-scanner/internal/core/service"
 	"github.com/dongockien/web-security-scanner/pkg/logger"
 	"github.com/dongockien/web-security-scanner/pkg/metrics"
@@ -25,27 +27,35 @@ func NewScanHandler(s service.ScanService) *ScanHandler {
 }
 
 type CreateScanRequest struct {
-	TargetURL string `json:"target_url" binding:"required,url"`
-	Config    string `json:"config"`
+	TargetURL string            `json:"target_url" binding:"required,url"`
+	Config    domain.ScanConfig `json:"config"`
 }
 
 func (h *ScanHandler) CreateScan(c *gin.Context) {
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields() // Chặn trường lạ, tránh drift
+
 	var req CreateScanRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := decoder.Decode(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Cấu trúc config không hợp lệ"})
+		return
+	}
+
+	if req.TargetURL == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Dữ liệu không hợp lệ hoặc URL sai định dạng"})
 		return
 	}
 
-	if req.Config == "" {
-		req.Config = "{}"
-	}
+	// Hợp nhất (Hydrate)
+	finalConfig := domain.HydrateScanConfig(req.Config)
+	configBytes, _ := json.Marshal(finalConfig)
 
 	// LẤY USER_ID TỪ MIDDLEWARE ĐỂ TRUYỀN XUỐNG SERVICE
 	userIDStr := c.GetString("user_id")
 	userID, _ := uuid.Parse(userIDStr)
 
 	// Truyền userID vào hàm
-	scan, err := h.scanService.CreateScan(c.Request.Context(), userID, req.TargetURL, req.Config)
+	scan, err := h.scanService.CreateScan(c.Request.Context(), userID, req.TargetURL, string(configBytes))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Không thể tạo phiên quét tại thời điểm này"})
 		return
@@ -64,6 +74,7 @@ type VulnInstance struct {
 	Evidence   string  `json:"evidence"`
 	Confidence float64 `json:"confidence"`
 	Context    string  `json:"context"`
+	CWE        string  `json:"cwe"`
 }
 
 type GroupedVuln struct {
@@ -95,11 +106,11 @@ func (h *ScanHandler) GetScan(c *gin.Context) {
 	groupedMap := make(map[string]*GroupedVuln)
 
 	for _, v := range vulns {
-		key := v.Type + "_" + v.Severity
+		key := string(v.Category) + "_" + v.Severity
 
 		if _, exists := groupedMap[key]; !exists {
 			groupedMap[key] = &GroupedVuln{
-				Type:      v.Type,
+				Type:      string(v.Category),
 				Severity:  v.Severity,
 				Count:     0,
 				Instances: []VulnInstance{},
@@ -113,17 +124,31 @@ func (h *ScanHandler) GetScan(c *gin.Context) {
 			Evidence:   v.Evidence,
 			Confidence: v.Confidence,
 			Context:    v.Context,
+			CWE:        v.CWE,
 		})
 	}
 
 	groupedResult := make([]GroupedVuln, 0)
+	severityCounts := map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
 	for _, group := range groupedMap {
 		groupedResult = append(groupedResult, *group)
+		severityCounts[group.Severity] += group.Count
 	}
+	
+	type ScanResponse struct {
+		*domain.Scan
+		SeverityCounts map[string]int `json:"severity_counts"`
+	}
+	
+	respScan := ScanResponse{
+		Scan:           scan,
+		SeverityCounts: severityCounts,
+	}
+
 	h.l.Info("Hoàn tất gom nhóm dữ liệu trả về", zap.Int("grouped_categories", len(groupedResult)))
 	c.JSON(http.StatusOK, gin.H{
 		"message":         "Thành công",
-		"scan":            scan,
+		"scan":            respScan,
 		"vulnerabilities": groupedResult,
 	})
 }

@@ -29,6 +29,12 @@ func NewProducer(brokers []string) (Producer, error) {
 	config.Producer.Return.Successes = true
 	config.Producer.RequiredAcks = sarama.WaitForAll
 	config.Producer.Retry.Max = 5
+	config.Producer.Retry.BackoffFunc = func(retries, maxRetries int) time.Duration {
+		base := 100 * time.Millisecond
+		delay := base * time.Duration(1<<retries)
+		jitter := time.Duration(float64(delay) * 0.2 * (0.5 - float64(time.Now().UnixNano()%1000)/1000.0))
+		return delay + jitter
+	}
 	
 	// [ENTERPRISE CONFIG]: Producer Idempotency (EXACTLY ONCE SEMANTICS)
 	config.Producer.Idempotent = true

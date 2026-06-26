@@ -19,10 +19,11 @@ type ScanJobEvent struct {
 	CreatedAt time.Time  `json:"created_at"`
 }
 type VulnerabilityEvent struct {
-	ScanID     uuid.UUID `json:"scan_id"`
-	Type       string    `json:"type"`
-	CWE        string    `json:"cwe"`
-	Severity   string    `json:"severity"`
+	ScanID     uuid.UUID    `json:"scan_id"`
+	Category   VulnCategory `json:"category"`
+	Variant    VulnVariant  `json:"variant"`
+	CWE        string       `json:"cwe"`
+	Severity   string       `json:"severity"`
 	Confidence float64   `json:"confidence"`
 	Context    string    `json:"context"`
 	URL        string    `json:"url"`
@@ -33,10 +34,20 @@ type VulnerabilityEvent struct {
 	Timestamp  time.Time `json:"timestamp"`
 }
 
-// [ENTERPRISE SCALE]: EndpointJobEvent đại diện cho một tác vụ quét nhỏ lẻ (Micro-task)
+type WorkloadType string
+
+const (
+	PassiveWorkload WorkloadType = "passive"
+	ActiveFastWorkload WorkloadType = "active-fast"
+	ActiveSlowWorkload WorkloadType = "active-slow"
+)
+
+//  EndpointJobEvent đại diện cho một tác vụ quét nhỏ lẻ (Micro-task)
 type EndpointJobEvent struct {
 	TaskID                uuid.UUID         `json:"task_id,omitempty"`
 	ScanID                uuid.UUID         `json:"scan_id"`
+	WorkloadType          WorkloadType      `json:"workload_type"` // "passive" hoặc "active"
+	Generation            int               `json:"generation"`
 	Endpoint              Endpoint          `json:"endpoint"`
 	Cookies               map[string]string `json:"cookies"`
 	FuzzStrategy          string            `json:"fuzz_strategy"`
@@ -46,4 +57,5 @@ type EndpointJobEvent struct {
 	DifferentialThreshold float64           `json:"differential_threshold"`
 	RPS                   int               `json:"rate_limit"`
 	Timestamp             time.Time         `json:"timestamp"`
+	EnqueuedAt            time.Time         `json:"enqueued_at"`
 }

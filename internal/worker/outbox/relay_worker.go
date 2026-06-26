@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/dongockien/web-security-scanner/internal/core/domain"
@@ -75,7 +76,7 @@ func (w *RelayWorker) Run(ctx context.Context) {
 		case <-ticker.C:
 			w.processBatch(ctx)
 			w.cleanupOldEvents(ctx)
-			w.processBatch(ctx)
+			w.cleanupZombieEvents(ctx)
 		}
 	}
 }
@@ -100,6 +101,12 @@ func (w *RelayWorker) processBatch(ctx context.Context) {
 	w.l.Debug("📬 Relay: Xử lý batch outbox events", zap.Int("count", len(events)))
 
 	for _, event := range events {
+		select {
+		case <-ctx.Done():
+			w.l.Info("🛑 Relay dừng khẩn cấp giữa batch do nhận được tín hiệu tắt")
+			return
+		default:
+		}
 		w.publishEvent(ctx, event)
 	}
 }
@@ -122,7 +129,12 @@ func (w *RelayWorker) publishEvent(ctx context.Context, event domain.OutboxEvent
 		return
 	}
 
-	if err := w.producer.PublishMessageWithKey(event.Topic, event.Key, event.Payload); err != nil {
+	kafkaKeyStr := event.Key
+	if strings.Contains(kafkaKeyStr, "|") {
+		kafkaKeyStr = strings.Split(kafkaKeyStr, "|")[0]
+	}
+
+	if err := w.producer.PublishMessageWithKey(event.Topic, kafkaKeyStr, event.Payload); err != nil {
 		metrics.OutboxPublishRetriesTotal.Inc()
 		w.l.Warn("⚠️ Relay: Kafka publish thất bại, sẽ retry sau",
 			zap.String("event_id", event.ID.String()),
@@ -163,5 +175,21 @@ func (w *RelayWorker) cleanupOldEvents(ctx context.Context) {
 		w.l.Warn("⚠️ Relay: Cleanup outbox_events thất bại", zap.Error(err))
 	} else {
 		w.l.Debug("✅ Relay: Hoàn tất dọn dẹp outbox_events")
+	}
+}
+
+// cleanupZombieEvents quét và phục hồi các outbox events bị kẹt ở trạng thái 'processing' quá 5 phút.
+// Việc này xử lý vấn đề graceful shutdown bị ngắt giữa chừng, để lại các event 'processing' zombie.
+func (w *RelayWorker) cleanupZombieEvents(ctx context.Context) {
+	sweepCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	affected, err := w.repo.ResetZombieOutboxEvents(sweepCtx, 5) // 5 phút
+	if err != nil {
+		w.l.Warn("⚠️ Relay: Lỗi khi quét Zombie Outbox Events", zap.Error(err))
+		return
+	}
+	if affected > 0 {
+		w.l.Info("🧟 Relay: Đã phục hồi các Zombie Outbox Events bị kẹt", zap.Int64("count", affected))
 	}
 }

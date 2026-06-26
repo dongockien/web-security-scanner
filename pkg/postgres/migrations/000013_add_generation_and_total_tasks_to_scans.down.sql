@@ -1,0 +1,4 @@
+ALTER TABLE scans DROP COLUMN IF EXISTS generation;
+ALTER TABLE scans DROP COLUMN IF EXISTS total_tasks;
+
+ALTER TABLE scan_tasks DROP COLUMN IF EXISTS generation;

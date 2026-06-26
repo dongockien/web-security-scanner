@@ -9,117 +9,254 @@ import (
 	"github.com/IBM/sarama"
 	"github.com/dongockien/web-security-scanner/internal/core/domain"
 	"github.com/dongockien/web-security-scanner/internal/worker/orchestrator"
+	"github.com/dongockien/web-security-scanner/pkg/config"
 	"github.com/dongockien/web-security-scanner/pkg/logger"
+	"github.com/dongockien/web-security-scanner/pkg/metrics"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
+
+type JobWrapper struct {
+	Job domain.EndpointJobEvent
+}
 
 type EndpointConsumerHandler struct {
 	orchestrator orchestrator.ScanOrchestrator
 	l            *zap.Logger
 	workerID     string
-	workerCount  int
+	cfg          *config.Config
+
+	ingressQueue chan JobWrapper
+	passiveQueue chan JobWrapper
+	fastQueue    chan JobWrapper
+	slowQueue    chan JobWrapper
+	retryQueue   chan JobWrapper
+	wg           sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
-func NewEndpointConsumerHandler(orch orchestrator.ScanOrchestrator, poolSize int) *EndpointConsumerHandler {
-	if poolSize <= 0 {
-		poolSize = 20
-	}
-
+func NewEndpointConsumerHandler(orch orchestrator.ScanOrchestrator, cfg *config.Config) *EndpointConsumerHandler {
 	workerUUID := uuid.New().String()
+	ctx, cancel := context.WithCancel(context.Background())
 
 	return &EndpointConsumerHandler{
 		orchestrator: orch,
 		l:            logger.Log.With(zap.String("module", "endpoint-worker"), zap.String("worker_id", workerUUID)),
 		workerID:     workerUUID,
-		workerCount:  poolSize,
+		cfg:          cfg,
+		ingressQueue: make(chan JobWrapper, 5000),
+		passiveQueue: make(chan JobWrapper, 1000),
+		fastQueue:    make(chan JobWrapper, 500),
+		slowQueue:    make(chan JobWrapper, 100),
+		retryQueue:   make(chan JobWrapper, 1000),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 }
 
-func (h *EndpointConsumerHandler) Setup(sarama.ConsumerGroupSession) error {
-	h.l.Info("Khởi tạo tiến trình xử lý điểm cuối thành công (Endpoint worker initialized)")
-	return nil
-}
-
-func (h *EndpointConsumerHandler) Cleanup(sarama.ConsumerGroupSession) error {
-	return nil
-}
-
-func (h *EndpointConsumerHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
-	type JobWrapper struct {
-		Msg *sarama.ConsumerMessage
-		Job domain.EndpointJobEvent
-	}
-
-	jobQueue := make(chan JobWrapper, h.workerCount*2) // Bounded Queue để tạo Backpressure
-	var wg sync.WaitGroup
-
-	// [KIẾN TRÚC ENTERPRISE]: Khởi chạy Dedicated Worker Pool
-	// Worker Pool tách biệt hoàn toàn khỏi luồng Kafka Ingestion,
-	// giúp Kafka Consumer không bao giờ bị khóa (Blocked) bởi Fuzzing logic.
-	for i := 0; i < h.workerCount; i++ {
-		wg.Add(1)
+// -----------------------------------------------------------------------------
+// 1. WORKER POOLS (Thực thi)
+// -----------------------------------------------------------------------------
+func (h *EndpointConsumerHandler) startWorkerPool(queue <-chan JobWrapper, poolSize int, workloadType string) {
+	h.l.Debug("Khởi động Worker Pool", zap.String("workload", workloadType), zap.Int("size", poolSize))
+	for i := 0; i < poolSize; i++ {
+		h.wg.Add(1)
 		go func(workerIndex int) {
-			defer wg.Done()
-			for wrapper := range jobQueue {
-				func() { // Dùng func ẩn danh để đảm bảo recover panic cho từng Job
-					defer func() {
-						if r := recover(); r != nil {
-							h.orchestrator.HandleWorkerPanic(context.Background(), wrapper.Job, r)
-						}
-					}()
-
-					h.l.Info("🚀 Đang bắt đầu quét Endpoint...",
-						zap.String("url", wrapper.Job.Endpoint.URL),
-						zap.Int32("partition", wrapper.Msg.Partition),
-						zap.Int64("offset", wrapper.Msg.Offset),
-						zap.Int("worker_index", workerIndex))
-
-					// [BẢO VỆ WORKER]: Tạo Timeout 15 phút cho mỗi Endpoint.
-					// Đảm bảo không có lỗi Socket/Network nào làm treo cứng Worker mãi mãi.
-					ctx, cancel := context.WithTimeout(session.Context(), 15*time.Minute)
-					defer cancel()
-
-					isCompleted := h.orchestrator.ExecuteEndpointTask(ctx, wrapper.Job, h.workerID)
-
-					if isCompleted {
-						session.MarkMessage(wrapper.Msg, "")
+			defer h.wg.Done()
+			for {
+				select {
+				case <-h.ctx.Done(): // Lắng nghe lệnh Shutdown an toàn
+					return
+				case wrapper, ok := <-queue:
+					if !ok {
+						return
 					}
-				}()
+
+					func() {
+						defer func() {
+							if r := recover(); r != nil {
+								h.orchestrator.HandleWorkerPanic(context.Background(), wrapper.Job, "", 0, r)
+							}
+						}()
+
+						if !wrapper.Job.EnqueuedAt.IsZero() {
+							latency := time.Since(wrapper.Job.EnqueuedAt).Seconds()
+							metrics.TaskQueueLatencySeconds.WithLabelValues(string(wrapper.Job.WorkloadType)).Observe(latency)
+						}
+
+						taskTimeoutStr := h.cfg.TaskTimeout
+						if taskTimeoutStr == "" {
+							taskTimeoutStr = "30m"
+						}
+						taskTimeoutDuration, err := time.ParseDuration(taskTimeoutStr)
+						if err != nil {
+							taskTimeoutDuration = 30 * time.Minute
+						}
+
+						ctx, cancel := context.WithTimeout(context.Background(), taskTimeoutDuration)
+						defer cancel()
+
+						h.orchestrator.ExecuteEndpointTask(ctx, wrapper.Job, h.workerID)
+					}()
+				}
 			}
 		}(i)
 	}
+}
 
-	// [KAFKA INGESTION LOOP]: Vòng lặp này siêu nhẹ, chỉ đọc tin nhắn và đẩy vào internal queue
+// -----------------------------------------------------------------------------
+// 2. DISPATCHER POOL (Phân luồng thông minh - Non Blocking)
+// -----------------------------------------------------------------------------
+func (h *EndpointConsumerHandler) startDispatcherPool(poolSize int) {
+	h.l.Info("Khởi động Dispatcher Pool", zap.Int("size", poolSize))
+	for i := 0; i < poolSize; i++ {
+		h.wg.Add(1)
+		go func() {
+			defer h.wg.Done()
+			for {
+				select {
+				case <-h.ctx.Done():
+					return
+				case wrapper, ok := <-h.ingressQueue:
+					if !ok {
+						return
+					}
+
+					var targetQueue chan JobWrapper
+					switch wrapper.Job.WorkloadType {
+					case domain.PassiveWorkload:
+						targetQueue = h.passiveQueue
+					case domain.ActiveSlowWorkload:
+						targetQueue = h.slowQueue
+					default:
+						targetQueue = h.fastQueue
+					}
+
+					// Route Non-Blocking
+					select {
+					case targetQueue <- wrapper:
+					default:
+						select {
+						case h.retryQueue <- wrapper:
+						default:
+							h.l.Warn("Hệ thống bão hòa, Drop task khỏi RAM (Sweeper sẽ cứu)", zap.String("workload", string(wrapper.Job.WorkloadType)))
+						}
+					}
+				}
+			}
+		}()
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 3. RETRY WORKER POOL (Tối ưu GC Pressure)
+// -----------------------------------------------------------------------------
+func (h *EndpointConsumerHandler) startRetryWorkerPool(poolSize int) {
+	h.l.Info("Khởi động Retry Pool", zap.Int("size", poolSize))
+	for i := 0; i < poolSize; i++ {
+		h.wg.Add(1)
+		go func() {
+			defer h.wg.Done()
+			for {
+				select {
+				case <-h.ctx.Done():
+					return
+				case wrapper, ok := <-h.retryQueue:
+					if !ok {
+						return
+					}
+
+					// Dùng time.Sleep() kết hợp kiểm tra context để tránh tạo hàng ngàn Timer object
+					select {
+					case <-h.ctx.Done():
+						return
+					default:
+						time.Sleep(1 * time.Second) // Nghỉ 1s trước khi thử lại
+						select {
+						case h.ingressQueue <- wrapper:
+						default:
+							h.l.Warn("Hệ thống quá tải toàn diện, nhường task cho DB Sweeper xử lý")
+						}
+					}
+				}
+			}
+		}()
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 4. LIFECYCLE MANAGEMENT
+// -----------------------------------------------------------------------------
+func (h *EndpointConsumerHandler) Start() {
+	passivePoolSize := h.cfg.PassivePoolSize
+	if passivePoolSize <= 0 {
+		passivePoolSize = 10
+	}
+	activePoolSize := h.cfg.ActivePoolSize
+	if activePoolSize <= 0 {
+		activePoolSize = 20
+	}
+	slowPoolSize := 2
+
+	// Dùng nguyên tắc của Netflix/Uber: Cấp số Dispatcher = số Fast worker / 2
+	dispatcherPoolSize := activePoolSize / 2
+	if dispatcherPoolSize <= 0 {
+		dispatcherPoolSize = 2
+	}
+
+	h.startWorkerPool(h.passiveQueue, passivePoolSize, "passive")
+	h.startWorkerPool(h.fastQueue, activePoolSize, "fast")
+	h.startWorkerPool(h.slowQueue, slowPoolSize, "slow")
+
+	h.startDispatcherPool(dispatcherPoolSize)
+	h.startRetryWorkerPool(dispatcherPoolSize) // Retry Pool cũng scale tương ứng
+
+	h.l.Info("Mô hình Ingress-Dispatcher-Retry đã kích hoạt", zap.Int("dispatchers", dispatcherPoolSize))
+}
+
+// ĐÂY LÀ 3 HÀM BẠN BỊ THIẾU TRƯỚC ĐÓ
+func (h *EndpointConsumerHandler) Stop() {
+	// Chỉ gọi cancel, KHÔNG close channels để tránh lỗi Panic Shutdown
+	h.cancel()
+	h.wg.Wait()
+}
+
+func (h *EndpointConsumerHandler) Setup(sarama.ConsumerGroupSession) error   { return nil }
+func (h *EndpointConsumerHandler) Cleanup(sarama.ConsumerGroupSession) error { return nil }
+
+// -----------------------------------------------------------------------------
+// 5. KAFKA INGEST
+// -----------------------------------------------------------------------------
+func (h *EndpointConsumerHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	for {
 		select {
 		case message, ok := <-claim.Messages():
 			if !ok {
-				close(jobQueue)
-				wg.Wait()
 				return nil
 			}
 
 			var job domain.EndpointJobEvent
 			if err := json.Unmarshal(message.Value, &job); err != nil {
-				h.l.Error("Lỗi giải mã tác vụ điểm cuối", zap.Error(err))
+				h.l.Error("Lỗi giải mã", zap.Error(err))
 				session.MarkMessage(message, "")
 				continue
 			}
 
-			// Đẩy Job vào Kênh Kín (Internal Queue).
-			// Nếu Kênh Kín đầy, tiến trình Ingestion sẽ tự động bị khựng lại (Natively Backpressure)
 			select {
-			case jobQueue <- JobWrapper{Msg: message, Job: job}:
+			case h.ingressQueue <- JobWrapper{Job: job}:
+				// Về mặt Kafka, đây là At-Most-Once (ACK sớm).
+				// Về mặt Hệ thống, ta đạt At-Least-Once nhờ DB Sweeper làm Source of Truth.
+				session.MarkMessage(message, "")
 			case <-session.Context().Done():
-				close(jobQueue)
-				wg.Wait()
+				return nil
+			case <-h.ctx.Done():
 				return nil
 			}
 
 		case <-session.Context().Done():
-			close(jobQueue)
-			wg.Wait()
+			return nil
+		case <-h.ctx.Done():
 			return nil
 		}
 	}

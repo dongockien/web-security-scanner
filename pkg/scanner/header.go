@@ -51,17 +51,13 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 	}
 
 	req.Header.Set("User-Agent", util.GetRandomUserAgent())
-	req.Header.Set("Connection", "close")
+	// [BẢN VÁ CRITICAL]: Xóa dòng req.Header.Set("Connection", "close") để cho phép TCP Keep-Alive
 	
-	var cookieParts []string
 	for k, v := range cookies {
-		cookieParts = append(cookieParts, k+"="+v)
+		req.AddCookie(&http.Cookie{Name: k, Value: v})
 	}
 	for k, v := range ep.Cookies {
-		cookieParts = append(cookieParts, k+"="+v)
-	}
-	if len(cookieParts) > 0 {
-		req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
+		req.AddCookie(&http.Cookie{Name: k, Value: v})
 	}
 
 	if len(ep.Params) > 0 || ep.ParamData != nil {
@@ -84,7 +80,7 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 		// Check HttpOnly
 		if !cookie.HttpOnly {
 			vulns = append(vulns, domain.Vulnerability{
-				ID: uuid.New(), ScanID: scanID, Type: "cookie-no-httponly", CWE: "CWE-1004",
+				ID: uuid.New(), ScanID: scanID, Category: domain.CategoryHeader, Variant: domain.VulnVariant("cookie-no-httponly"), CWE: "CWE-1004",
 				Severity: "Medium", Confidence: 1.0, Context: "Cookie: " + cookie.Name,
 				URL: ep.URL, Evidence: fmt.Sprintf("Cookie '%s' missing HttpOnly flag", cookie.Name),
 				CreatedAt: time.Now(),
@@ -93,7 +89,7 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 		// Check Secure
 		if !cookie.Secure && strings.HasPrefix(ep.URL, "https") {
 			vulns = append(vulns, domain.Vulnerability{
-				ID: uuid.New(), ScanID: scanID, Type: "cookie-no-secure", CWE: "CWE-614",
+				ID: uuid.New(), ScanID: scanID, Category: domain.CategoryHeader, Variant: domain.VulnVariant("cookie-no-secure"), CWE: "CWE-614",
 				Severity: "Medium", Confidence: 1.0, Context: "Cookie: " + cookie.Name,
 				URL: ep.URL, Evidence: fmt.Sprintf("Cookie '%s' missing Secure flag on HTTPS", cookie.Name),
 				CreatedAt: time.Now(),
@@ -123,7 +119,7 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 			if len(foundValues) == 0 {
 				// Báo lỗi Missing Header dựa trên Evidence trong JSON
 				vulns = append(vulns, domain.Vulnerability{
-					ID: uuid.New(), ScanID: scanID, Type: "missing-header-" + strings.ToLower(expectedHeaderName),
+					ID: uuid.New(), ScanID: scanID, Category: domain.CategoryHeader, Variant: domain.VulnVariant("missing-header-" + strings.ToLower(expectedHeaderName)),
 					CWE: config.CWE, Severity: rule.Severity, Confidence: 1.0, Context: "Response Header",
 					URL: ep.URL, Evidence: fmt.Sprintf("Evidence: %s", config.Evidence),
 					CreatedAt: time.Now(),
@@ -132,7 +128,7 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 				// Check trùng lặp Header (Lỗi cấu hình server phổ biến)
 				if len(foundValues) > 1 {
 					vulns = append(vulns, domain.Vulnerability{
-						ID: uuid.New(), ScanID: scanID, Type: "duplicate-header-" + strings.ToLower(expectedHeaderName),
+						ID: uuid.New(), ScanID: scanID, Category: domain.CategoryHeader, Variant: domain.VulnVariant("duplicate-header-" + strings.ToLower(expectedHeaderName)),
 						CWE: config.CWE, Severity: "Low", Confidence: 1.0, Context: "Response Header",
 						URL: ep.URL, Evidence: fmt.Sprintf("Evidence: Multiple %s headers found (Misconfiguration) - Values: %v", expectedHeaderName, foundValues),
 						CreatedAt: time.Now(),
@@ -145,7 +141,7 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 				if strings.EqualFold(expectedHeaderName, "X-Frame-Options") {
 					if valLower != "deny" && valLower != "sameorigin" {
 						vulns = append(vulns, domain.Vulnerability{
-							ID: uuid.New(), ScanID: scanID, Type: "misconfigured-header-xfo", CWE: "CWE-1021",
+							ID: uuid.New(), ScanID: scanID, Category: domain.CategoryHeader, Variant: domain.VulnVariant("misconfigured-header-xfo"), CWE: "CWE-1021",
 							Severity: "Medium", Confidence: 1.0, Context: "Response Header",
 							URL: ep.URL, Evidence: fmt.Sprintf("Invalid X-Frame-Options value: '%s'. Expected: DENY or SAMEORIGIN", foundValues[0]),
 							CreatedAt: time.Now(),
@@ -154,7 +150,7 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 				} else if strings.EqualFold(expectedHeaderName, "X-Content-Type-Options") {
 					if valLower != "nosniff" {
 						vulns = append(vulns, domain.Vulnerability{
-							ID: uuid.New(), ScanID: scanID, Type: "misconfigured-header-xcto", CWE: "CWE-693",
+							ID: uuid.New(), ScanID: scanID, Category: domain.CategoryHeader, Variant: domain.VulnVariant("misconfigured-header-xcto"), CWE: "CWE-693",
 							Severity: "Medium", Confidence: 1.0, Context: "Response Header",
 							URL: ep.URL, Evidence: fmt.Sprintf("Invalid X-Content-Type-Options value: '%s'. Expected: nosniff", foundValues[0]),
 							CreatedAt: time.Now(),
@@ -163,7 +159,7 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 				} else if strings.EqualFold(expectedHeaderName, "Content-Security-Policy") {
 					if strings.Contains(valLower, "'unsafe-inline'") || strings.Contains(valLower, "'unsafe-eval'") {
 						vulns = append(vulns, domain.Vulnerability{
-							ID: uuid.New(), ScanID: scanID, Type: "weak-csp", CWE: "CWE-1021",
+							ID: uuid.New(), ScanID: scanID, Category: domain.CategoryHeader, Variant: domain.VulnVariant("weak-csp"), CWE: "CWE-1021",
 							Severity: "Medium", Confidence: 1.0, Context: "Response Header",
 							URL: ep.URL, Evidence: fmt.Sprintf("Weak CSP: Contains 'unsafe-inline' or 'unsafe-eval': %s", foundValues[0]),
 							CreatedAt: time.Now(),
@@ -172,7 +168,7 @@ func CheckSecurityHeaders(ctx context.Context, ep domain.Endpoint, scanID uuid.U
 				} else if strings.EqualFold(expectedHeaderName, "Strict-Transport-Security") {
 					if !strings.Contains(valLower, "max-age=") {
 						vulns = append(vulns, domain.Vulnerability{
-							ID: uuid.New(), ScanID: scanID, Type: "misconfigured-header-hsts", CWE: "CWE-523",
+							ID: uuid.New(), ScanID: scanID, Category: domain.CategoryHeader, Variant: domain.VulnVariant("misconfigured-header-hsts"), CWE: "CWE-523",
 							Severity: "Medium", Confidence: 1.0, Context: "Response Header",
 							URL: ep.URL, Evidence: fmt.Sprintf("HSTS header missing 'max-age' directive: %s", foundValues[0]),
 							CreatedAt: time.Now(),

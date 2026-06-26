@@ -2,6 +2,7 @@ package crawler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -20,13 +21,18 @@ import (
 	"go.uber.org/zap"
 )
 
-func normalizeURL(rawURL string) string {
-	u, err := url.Parse(rawURL)
+// Khai báo lỗi chuẩn hóa cho toàn hệ thống
+var ErrRobotsBlocked = errors.New("access blocked by robots.txt policy")
+
+func normalizeURL(u string) string {
+	parsed, err := url.Parse(u)
 	if err != nil {
-		return rawURL // Nếu lỗi parse, trả về nguyên gốc để hệ thống tự xử lý sau
+		return u
 	}
-	u.Fragment = "" // Tước bỏ hoàn toàn dấu neo (#)
-	return u.String()
+	// KHÔNG XÓA trailing slash vì nó làm thay đổi đường dẫn (gây ra 301 Redirect)
+	// KHÔNG XÓA Query ở đây vì nó làm thay đổi bản chất của Endpoint!
+	parsed.Fragment = ""
+	return parsed.String()
 }
 
 // RunCrawler cào toàn bộ URL và bóc tách các tham số (Endpoint) có khả năng bị tấn công
@@ -92,7 +98,7 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 
 	c.OnResponse(func(r *colly.Response) {
 		logger.Log.Info("Crawler tải trang", zap.String("url", r.Request.URL.String()), zap.Int("status", r.StatusCode))
-		
+
 		// [ENTERPRISE FEATURE]: Thu thập Cookie từ Server để Fuzzer có thể tấn công sau này
 		setCookies := r.Headers.Get("Set-Cookie")
 		if setCookies != "" {
@@ -193,10 +199,8 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 		} else {
 			absoluteURL = e.Request.AbsoluteURL(action)
 		}
-		
-		// Clean trailing slashes to avoid // issues
-		absoluteURL = strings.TrimSuffix(absoluteURL, "/")
 
+		// KHÔNG xóa trailing slash - tránh gây 301 Redirect mất session khi scan
 		if absoluteURL == "" {
 			return
 		}
@@ -263,12 +267,17 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 	})
 	logger.Log.Info("Crawler bắt đầu xâm nhập", zap.String("target", targetURL))
 
-	// FIX 2: Phát lệnh Visit ở cuối cùng và in log đúng chuẩn của Reviewer
 	err = c.Visit(targetURL)
 	if err != nil {
 		if strings.Contains(err.Error(), "blocked by robots.txt") {
 			logger.Log.Warn("Crawler bị chặn bởi robots.txt của máy chủ!", zap.String("target", targetURL))
 			logger.Log.Info("Mẹo: Hãy set 'ignore_robots': true trong Config nếu bạn đang kiểm thử nội bộ có sự cho phép.")
+
+			// [CHỖ SAI HIỆN TẠI]: Bạn đang return nil, err (tức là trả về lỗi gốc của thư viện Colly)
+			// return nil, err
+
+			// [SỬA THÀNH ĐÚNG]: Phải trả về biến Sentinel Error thì Engine mới nhận diện được!
+			return nil, ErrRobotsBlocked
 		} else {
 			logger.Log.Error("Crawler không thể truy cập trang gốc", zap.Error(err))
 		}
@@ -279,4 +288,3 @@ func RunCrawler(targetURL string, maxDepth int, scanID string, cookies map[strin
 	metrics.UrlsCrawledTotal.Add(float64(len(endpoints)))
 	return endpoints, nil
 }
-

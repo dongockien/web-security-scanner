@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/dongockien/web-security-scanner/internal/core/domain"
@@ -83,7 +82,7 @@ func isXSSReflected(body, rawPayload, wirePayload string) XSSContext {
 	}
 
 	// State 1B: Tìm chuỗi Network (URL-encoded)
-	if strings.ToLower(wireMarker) != strings.ToLower(marker) {
+	if !strings.EqualFold(wireMarker, marker) {
 		resWire := analyzeReflection(body, wireMarker)
 		if resWire.Reflected {
 			if wirePayload != wireMarker && !strings.Contains(strings.ToLower(body), strings.ToLower(wirePayload)) {
@@ -227,7 +226,7 @@ func analyzeReflection(body, probe string) XSSContext {
 }
 
 // generateSmartPayloads tạo danh sách payload tối ưu nhất cho ngữ cảnh hiện tại (Layer 2)
-func generateSmartPayloads(xssCtx XSSContext, originalPayloads []string, maxCount int, encoders []string, antiContexts []string) []string {
+func generateSmartPayloads(xssCtx XSSContext, originalPayloads []string, maxCount int, antiContexts []string) []string {
 	for _, ac := range antiContexts {
 		if strings.EqualFold(xssCtx.Type, ac) {
 			return nil
@@ -254,9 +253,7 @@ func generateSmartPayloads(xssCtx XSSContext, originalPayloads []string, maxCoun
 		smart = append(smart, "\"},\"x\":alert(1),\"y\":\"", "\"><script>alert(1)</script>")
 	}
 
-	for _, p := range originalPayloads {
-		smart = append(smart, p)
-	}
+	smart = append(smart, originalPayloads...)
 
 	if len(smart) > maxCount && maxCount > 0 {
 		return smart[:maxCount]
@@ -265,7 +262,7 @@ func generateSmartPayloads(xssCtx XSSContext, originalPayloads []string, maxCoun
 }
 
 // calculateConfidence tính toán độ tin cậy của phát hiện (Layer 2)
-func calculateConfidence(xssCtx XSSContext, isEscaped bool) float64 {
+func calculateConfidence(xssCtx XSSContext) float64 {
 	// [BẢN VÁ]: Trọng số XSS không phụ thuộc vào Probe ban đầu bị escaped hay không.
 	// Nếu Payload thực tế lọt qua được và chạy, nó LÀ LỖ HỔNG!
 	switch xssCtx.Type {
@@ -287,29 +284,15 @@ func calculateConfidence(xssCtx XSSContext, isEscaped bool) float64 {
 var xssBlacklistRegex = regexp.MustCompile(`(?i)\b(password|pass|pwd|token|csrf|email|logout)\b`)
 
 // CheckXSS thực hiện kiểm thử lỗ hổng XSS (Layer 2)
-func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, opts ScanOptions, limiter Limiter, l *zap.Logger) []domain.Vulnerability {
-	var vulns []domain.Vulnerability
-	var mu sync.Mutex
-	headerTargets := []string{"User-Agent", "Referer", "X-Forwarded-For", "X-Client-IP", "X-Real-IP"}
 
+func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies map[string]string, rule *ScanRule, opts ScanOptions, limiter Limiter, l *zap.Logger) []domain.Vulnerability {
 	if l == nil {
 		l = logger.Log
 	}
 
 	u, err := url.Parse(ep.URL)
 	if err != nil {
-		return vulns
-	}
-
-	baseURL := u.Scheme + "://" + u.Host + u.Path
-
-	fuzzTargets := url.Values{}
-	if ep.Method == "GET" {
-		fuzzTargets = u.Query()
-	} else {
-		for k, v := range ep.ParamData {
-			fuzzTargets.Add(k, v)
-		}
+		return nil
 	}
 
 	allCookies := make(map[string]string)
@@ -320,597 +303,291 @@ func CheckXSS(ctx context.Context, ep domain.Endpoint, scanID uuid.UUID, cookies
 		allCookies[k] = v
 	}
 
+	baseURL := u.Scheme + "://" + u.Host + u.Path
+	// fuzzTargets := url.Values{}
+	// if ep.Method == "GET" {
+	// 	fuzzTargets = u.Query()
+	// } else {
+	// 	for k, v := range ep.ParamData {
+	// 		fuzzTargets.Add(k, v)
+	// 	}
+	// }
+
+	fuzzTargets := url.Values{}
+
+	// 1. Lấy tham số từ Query URL
+	for k, v := range u.Query() {
+		fuzzTargets[k] = v
+	}
+
+	// 2. Lấy TẤT CẢ tham số từ Form HTML (Bất kể GET hay POST)
+	if ep.ParamData != nil {
+		for k, v := range ep.ParamData {
+			if _, exists := fuzzTargets[k]; !exists {
+				fuzzTargets.Set(k, v)
+			}
+		}
+	}
+
+	if len(fuzzTargets) == 0 {
+		l.Warn("Không tìm thấy tham số gốc, kích hoạt Active Param Mining (XSS Wordlist)", zap.String("url", ep.URL))
+
+		// Danh sách các tham số thường in thẳng ra màn hình (Reflected)
+		commonXSSParams := []string{"q", "search", "name", "msg", "keyword", "url", "redirect", "next", "ref", "query"}
+		for _, param := range commonXSSParams {
+			fuzzTargets.Set(param, "test_value")
+		}
+		fuzzTargets.Set("Submit", "Submit")
+		fuzzTargets.Set("btnSign", "Sign+Guestbook")
+	}
+	baseReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+	setupXSSRequest(baseReq, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u)
+
 	client := httpclient.GlobalClient
 
-	// --- [PHASE 0: BASELINE MEASUREMENT] ---
-	var baselineStatusCode int
-	baseReq, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-	if baseReq != nil {
-		setupXSSRequest(baseReq, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u, "", nil)
-		respB, errB := doRequestWithRetry(ctx, client, baseReq, limiter)
-		if errB == nil && respB != nil {
-			baselineStatusCode = respB.StatusCode
-			respB.Body.Close()
-		}
-	}
-
-	if baselineStatusCode != 200 && baselineStatusCode != 0 {
-		l.Debug("XSS skipping endpoint due to non-200 baseline", zap.String("url", baseURL), zap.Int("status", baselineStatusCode))
-	}
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 10)
-
-	// --- [PHASE 1: PARAMETER FUZZING (URL & BODY)] ---
-	type bestVuln struct {
-		confidence float64
-		vuln       domain.Vulnerability
-	}
-	bestVulns := make(map[string]*bestVuln)
-
-	// [LAYER 0: BATCH ECHO CHECK] - Chia lô (Chunking) an toàn tuyệt đối (Chuẩn Enterprise F1)
-	reflectedParams := make(map[string]bool)
-
-	var targetKeys []string
-	for pName, v := range fuzzTargets {
-		if len(v) > 0 {
-			targetKeys = append(targetKeys, pName)
-		}
-	}
-
-	const batchSize = 15 // Giới hạn 15 tham số mỗi request
-	for i := 0; i < len(targetKeys); i += batchSize {
-		end := i + batchSize
-		if end > len(targetKeys) {
-			end = len(targetKeys)
-		}
-		batchKeys := targetKeys[i:end]
-
-		reqE, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-		eValues := url.Values{}
-		batchMarkers := make(map[string]string) // Chỉ chứa marker của lô HIỆN TẠI
-
-		// Dựng request cho lô hiện tại
-		for k, v := range fuzzTargets {
-			isFuzzedInBatch := false
-			for _, bk := range batchKeys {
-				if k == bk {
-					isFuzzedInBatch = true
-					break
-				}
-			}
-
-			if isFuzzedInBatch {
-				marker := "AG_E_" + uuid.New().String()[:6]
-				batchMarkers[k] = marker // Chỉ lưu vào Map nội bộ của lô này
-				eValues.Set(k, marker)
-			} else if len(v) > 0 {
-				eValues.Set(k, v[0]) // Các tham số ngoài lô này giữ giá trị gốc
-			}
-		}
-
-		setupXSSRequest(reqE, ep.Method, eValues, ep.PayloadFormat, allCookies, u, "", nil)
-		respE, errE := doRequestWithRetry(ctx, client, reqE, limiter)
-		if errE == nil && respE != nil {
-			bodyBytes, _ := io.ReadAll(respE.Body)
-			respE.Body.Close()
-			bodyStr := toUTF8(bodyBytes, respE.Header.Get("Content-Type"))
-
-			// Quét xem Marker nào của LÔ NÀY xuất hiện trong body
-			lowerBodyStr := strings.ToLower(bodyStr)
-			for pName, marker := range batchMarkers {
-				if strings.Contains(lowerBodyStr, strings.ToLower(marker)) {
-					reflectedParams[pName] = true // Đánh dấu vào danh sách tổng
-				}
-			}
-			
-			// Giải phóng RAM ngay lập tức
-			bodyBytes = nil
-			bodyStr = ""
-		}
-	}
-
-	for paramName, paramValues := range fuzzTargets {
-		// [BẢN VÁ KIẾN TRÚC]: Xóa bỏ việc Block từ trứng nước. 
-		// Cho phép Layer 1 (Probe) có cơ hội gánh team nếu Layer 0 thất bại do sai cấu trúc Form.
-		// (Chốt chặn thực sự nằm ở sau bước Probe bên dưới)
-
-		if ctx.Err() != nil {
-			goto WaitAndReturn
-		}
-		if len(paramValues) == 0 {
+	var targets []InjectionTarget
+	for pName, pVals := range fuzzTargets {
+		if xssBlacklistRegex.MatchString(pName) {
 			continue
 		}
-
-		// [LAYER 1: PROBE & CONTEXT DETECTION]
-		probe := "X" + uuid.New().String()[:4] + "<>\"'"
-
-		var xssCtx XSSContext
-		{
-			reqP, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-			pValues := url.Values{}
-			for k, v := range fuzzTargets {
-				if k == paramName {
-					pValues.Set(k, probe)
-				} else {
-					pValues.Set(k, v[0])
-				}
-			}
-			setupXSSRequest(reqP, ep.Method, pValues, ep.PayloadFormat, allCookies, u, paramName, rule.Encoders)
-			respP, errP := doRequestWithRetry(ctx, client, reqP, limiter)
-			if errP == nil && respP != nil {
-				pBody, _ := io.ReadAll(respP.Body)
-				respP.Body.Close()
-				bodyStr := toUTF8(pBody, respP.Header.Get("Content-Type"))
-				wireProbe := url.QueryEscape(probe)
-				xssCtx = isXSSReflected(bodyStr, probe, wireProbe)
-				// [BẢN VÁ]: Giải phóng RAM
-				pBody = nil
-				bodyStr = ""
-			}
+		if len(pVals) > 0 {
+			targets = append(targets, &ParamTarget{PName: pName, POriginalValue: pVals[0]})
 		}
+	}
 
-		// [BẢN VÁ KIẾN TRÚC]: Nếu Layer 0 đã xác nhận có phản xạ, ta BẮT BUỘC PHẢI FUZZ!
-		// Bỏ qua cờ IsEntity. Kể cả khi Server cố tình encode (Entity/Escape),
-		// ta vẫn xả Fuzzing Payload để xem WAF/Sanitizer của họ có bị lủng (Bypass) hay không.
-		if !xssCtx.Reflected && !reflectedParams[paramName] {
-			continue
+	ignoredCookies := map[string]bool{"phpsessid": true, "security": true, "xsrf-token": true, "csrf-token": true, "session": true, "jsessionid": true}
+	for cName, cVal := range allCookies {
+		if !ignoredCookies[strings.ToLower(cName)] {
+			targets = append(targets, &CookieTarget{CName: cName, COriginalValue: cVal})
 		}
+	}
 
-		// [LAYER 2: SMART PAYLOAD GENERATION]
-		limitPayloads := opts.MaxPayloads
-		if xssCtx.IsEscaped && xssCtx.Type != "script" && xssCtx.Type != "event" && xssCtx.Type != "javascript_protocol" && xssCtx.Type != "broken_context" {
-			maxXssSafe := opts.MaxXssSafeCapping
-			if maxXssSafe <= 0 {
-				maxXssSafe = 5
-			}
-			limitPayloads = maxXssSafe
-		}
-		activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, limitPayloads, rule.Encoders, rule.AntiContexts)
+	headerTargets := []string{"User-Agent", "Referer", "X-Forwarded-For", "X-Client-IP", "X-Real-IP"}
+	for _, hName := range headerTargets {
+		targets = append(targets, &HeaderTarget{HName: hName, HOriginalValue: "127.0.0.1"})
+	}
 
-		for _, pLoad := range activePayloads {
+	if opts.MaxConcurrency <= 0 {
+		opts.MaxConcurrency = 5
+	}
+	executor := JobExecutor{MaxConcurrency: opts.MaxConcurrency, Limiter: limiter, Client: client}
+	jobs := make(chan FuzzJob, opts.MaxConcurrency*2)
+
+	go func() {
+		defer close(jobs)
+		const batchSize = 15
+		for i := 0; i < len(targets); i += batchSize {
 			if ctx.Err() != nil {
-				goto WaitAndReturn
+				return
 			}
 
-			// OPTIMIZATION: Nếu đã tìm thấy lỗ hổng 1.0 (script/event), skip payload còn lại
-			mu.Lock()
-			if bv, exists := bestVulns[paramName]; exists && bv.confidence >= 1.0 {
-				mu.Unlock()
+			end := i + batchSize
+			if end > len(targets) {
+				end = len(targets)
+			}
+			batchTargets := targets[i:end]
+
+			probeReq := baseReq.Clone(ctx)
+			markers := make(map[string]InjectionTarget)
+
+			for _, target := range batchTargets {
+				marker := "AG_E_" + uuid.New().String()[:6]
+				markers[marker] = target
+				_ = target.Apply(probeReq, marker)
+			}
+
+			if limiter != nil {
+				_ = limiter.Wait(ctx)
+			}
+
+			respP, errP := doRequestWithRetry(ctx, client, probeReq, nil, RetryPolicy{Mode: RetryBestEffort, MaxAttempts: 3})
+			if errP != nil || respP == nil {
 				continue
 			}
-			mu.Unlock()
 
-			fuzzVariants := GenerateFuzzValues(paramValues[0], pLoad, opts.Strategy)
-			for _, fVal := range fuzzVariants {
+			bodyBytes, _ := httpclient.ReadSafeResponseBody(respP)
+			respP.Body.Close()
+			bodyStr := toUTF8(bodyBytes, respP.Header.Get("Content-Type"))
+
+			for marker, target := range markers {
 				if ctx.Err() != nil {
-					goto WaitAndReturn
+					return
 				}
-				wg.Add(1)
-				go func(pName, finalValue, payload string, currentCtx XSSContext) {
-					defer wg.Done()
-					select {
-					case <-ctx.Done():
-						return
-					case sem <- struct{}{}:
-					}
-					defer func() { <-sem }()
 
-					req, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-					pValues := url.Values{}
-					for k, v := range fuzzTargets {
-						if k == pName {
-							pValues.Set(k, finalValue)
-						} else {
+				if !strings.Contains(bodyStr, marker) {
+					continue
+				}
+
+				xssCtx := analyzeReflection(bodyStr, marker)
+				if !xssCtx.Reflected {
+					continue
+				}
+
+				activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, opts.MaxPayloads, nil)
+
+				for _, payload := range activePayloads {
+					fuzzVariants := GenerateFuzzValues(target.OriginalValue(), payload, opts.Strategy)
+					for _, fVal := range fuzzVariants {
+						if ctx.Err() != nil {
+							return
+						}
+
+						// 1. Dựng lại khung Request với đầy đủ tham số gốc (Bao gồm cả Submit=Submit)
+						pValues := url.Values{}
+						for k, v := range fuzzTargets {
 							pValues.Set(k, v[0])
 						}
-					}
-					setupXSSRequest(req, ep.Method, pValues, ep.PayloadFormat, allCookies, u, pName, rule.Encoders)
 
-					resp, err := doRequestWithRetry(ctx, client, req, limiter)
-					if err != nil {
-						return
-					}
+						req, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
+						setupXSSRequest(req, ep.Method, pValues, ep.PayloadFormat, allCookies, u)
 
-					bodyBytes, _ := io.ReadAll(resp.Body)
-					contentType := resp.Header.Get("Content-Type")
-					resp.Body.Close()
-					bodyStr := toUTF8(bodyBytes, contentType)
+						// 3. Encode Payload NGAY TRƯỚC KHI Inject
+						encodedFuzzValue := ApplyEncoders(fVal, rule.Encoders)
 
-					isVuln := false
-					evidence := ""
-					severity := rule.Severity
-					confidence := 0.0
+						// 4. Inject Payload bằng tính đa hình
+						_ = target.Apply(req, encodedFuzzValue)
 
-					nosniff := strings.ToLower(resp.Header.Get("X-Content-Type-Options")) == "nosniff"
-					isJSON := strings.Contains(strings.ToLower(contentType), "json")
-					isXML := strings.Contains(strings.ToLower(contentType), "xml")
-
-					// [BẢN VÁ]: Chỉ quét JSON/XML nếu thiếu Header phòng thủ nosniff (Chống MIME Sniffing XSS)
-					isInterestingContent := strings.Contains(strings.ToLower(contentType), "text/") ||
-						contentType == "" ||
-						((isJSON || isXML) && !nosniff)
-
-					resMatch := XSSContext{Type: "unknown"}
-					if isInterestingContent {
-						wirePayload := url.QueryEscape(payload)
-						resMatch = isXSSReflected(bodyStr, payload, wirePayload)
-						lowerPayload := strings.ToLower(payload)
-						if resMatch.Reflected && !resMatch.IsEntity {
-							if !currentCtx.InSafeTag || strings.Contains(lowerPayload, "</") {
-								isVuln = true
-								confidence = calculateConfidence(resMatch, resMatch.IsEscaped)
-								evidence = fmt.Sprintf("Payload: %s | Evidence: [Confidence: %.2f] Reflected XSS on Page (%s)", payload, confidence, resMatch.Type)
-								if resMatch.Type == "event" || resMatch.Type == "javascript_protocol" || resMatch.Type == "broken_context" {
-									severity = "Critical"
-								} else if resMatch.Type == "script" {
-									severity = "High"
-								}
-							}
+						jobs <- FuzzJob{
+							Target:      target,
+							Payload:     payload,
+							Rule:        rule,
+							BaseContext: xssCtx,
+							Request:     req,
+							Evaluate: func(resp *http.Response, body []byte, duration time.Duration) *DetectionResult {
+								return evaluateXSS(resp, body, fVal, encodedFuzzValue)
+							},
 						}
 					}
-
-					if isVuln {
-						mu.Lock()
-						existing, exists := bestVulns[pName]
-						if !exists || confidence > existing.confidence {
-							l.Info(fmt.Sprintf("[VULN_FOUND] XSS | Confidence: %.2f | Type: %s", confidence, resMatch.Type),
-								zap.String("url", ep.URL),
-								zap.String("scan_id", scanID.String()))
-							bestVulns[pName] = &bestVuln{
-								confidence: confidence,
-								vuln: domain.Vulnerability{
-									ID:         uuid.New(),
-									ScanID:     scanID,
-									Type:       rule.Type,
-									CWE:        rule.CWE,
-									Severity:   severity,
-									Confidence: confidence,
-									Context:    resMatch.Type,
-									URL:        ep.URL,
-									Parameter:  pName,
-									Payload:    payload,
-									Evidence:   evidence,
-									CreatedAt:  time.Now(),
-								},
-							}
-						}
-						mu.Unlock()
-					}
-
-					// [BẢN VÁ]: Giải phóng RAM lập tức (Garbage Collection Helper)
-					bodyBytes = nil
-					bodyStr = ""
-				}(paramName, fVal, pLoad, xssCtx)
-			}
-		}
-	}
-
-	// --- [PHASE 2: COOKIE FUZZING] ---
-	for cookieName, cookieValue := range allCookies {
-		if ctx.Err() != nil {
-			goto WaitAndReturn
-		}
-		if xssBlacklistRegex.MatchString(cookieName) {
-			continue
-		}
-
-		probe := "AGPROBE_COOKIE_" + uuid.New().String()[:8] + "<>\"'"
-		var xssCtx XSSContext
-		{
-			reqP, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-			fuzzCookies := make(map[string]string)
-			for k, v := range allCookies {
-				fuzzCookies[k] = v
-			}
-			fuzzCookies[cookieName] = probe
-			setupXSSRequest(reqP, ep.Method, fuzzTargets, ep.PayloadFormat, fuzzCookies, u, "", nil)
-			respP, errP := doRequestWithRetry(ctx, client, reqP, limiter)
-			if errP == nil && respP != nil {
-				pBody, _ := io.ReadAll(respP.Body)
-				respP.Body.Close()
-				bodyStr := toUTF8(pBody, respP.Header.Get("Content-Type"))
-				wireProbe := url.QueryEscape(probe)
-				xssCtx = isXSSReflected(bodyStr, probe, wireProbe)
-			}
-		}
-
-		// [BẢN VÁ KIẾN TRÚC]: Ép buộc Fuzzing nếu Probe có phản hồi, bất chấp bị encode hay không
-		if !xssCtx.Reflected {
-			continue
-		}
-
-		maxSecondary := opts.MaxSecondaryCapping
-		if maxSecondary <= 0 {
-			maxSecondary = 5
-		}
-		activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, maxSecondary, rule.Encoders, rule.AntiContexts)
-
-		for _, pLoad := range activePayloads {
-			if ctx.Err() != nil {
-				goto WaitAndReturn
-			}
-
-			key := cookieName + "_cookie"
-			mu.Lock()
-			if bv, exists := bestVulns[key]; exists && bv.confidence >= 1.0 {
-				mu.Unlock()
-				continue
-			}
-			mu.Unlock()
-
-			fuzzVariants := GenerateFuzzValues(cookieValue, pLoad, opts.Strategy)
-			for _, fVal := range fuzzVariants {
-				if ctx.Err() != nil {
-					goto WaitAndReturn
 				}
-				wg.Add(1)
-				go func(cName, finalValue, payload string, currentCtx XSSContext) {
-					defer wg.Done()
-					select {
-					case <-ctx.Done():
-						return
-					case sem <- struct{}{}:
-					}
-					defer func() { <-sem }()
-
-					req, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-					fuzzCookies := make(map[string]string)
-					for k, v := range allCookies {
-						fuzzCookies[k] = v
-					}
-					fuzzCookies[cName] = finalValue
-					setupXSSRequest(req, ep.Method, fuzzTargets, ep.PayloadFormat, fuzzCookies, u, "", nil)
-
-					resp, err := doRequestWithRetry(ctx, client, req, limiter)
-					if err != nil {
-						return
-					}
-
-					bodyBytes, _ := io.ReadAll(resp.Body)
-					contentType := resp.Header.Get("Content-Type")
-					resp.Body.Close()
-					bodyStr := toUTF8(bodyBytes, contentType)
-
-					isVuln := false
-					evidence := ""
-					severity := rule.Severity
-					confidence := 0.0
-
-					nosniff := strings.ToLower(resp.Header.Get("X-Content-Type-Options")) == "nosniff"
-					isJSON := strings.Contains(strings.ToLower(contentType), "json")
-					isXML := strings.Contains(strings.ToLower(contentType), "xml")
-
-					isInterestingContent := strings.Contains(strings.ToLower(contentType), "text/") ||
-						contentType == "" ||
-						((isJSON || isXML) && !nosniff)
-
-					resMatch := XSSContext{Type: "unknown"}
-					if isInterestingContent {
-						wirePayload := url.QueryEscape(payload)
-						resMatch = isXSSReflected(bodyStr, payload, wirePayload)
-						lowerPayload := strings.ToLower(payload)
-
-						if resMatch.Reflected && !resMatch.IsEntity {
-							if !currentCtx.InSafeTag || strings.Contains(lowerPayload, "</") {
-								isVuln = true
-								confidence = calculateConfidence(resMatch, resMatch.IsEscaped)
-								evidence = fmt.Sprintf("[Confidence: %.2f] Reflected XSS via Cookie (%s)", confidence, resMatch.Type)
-								// [ENTERPRISE STANDARD]: Severity không đổi dựa trên confidence
-								if resMatch.Type == "event" || resMatch.Type == "javascript_protocol" || resMatch.Type == "broken_context" {
-									severity = "Critical"
-								} else {
-									severity = "High"
-								}
-							}
-						}
-					}
-
-					if isVuln {
-						mu.Lock()
-						key := cName + "_cookie"
-						existing, exists := bestVulns[key]
-						if !exists || confidence > existing.confidence {
-							bestVulns[key] = &bestVuln{
-								confidence: confidence,
-								vuln: domain.Vulnerability{
-									ID: uuid.New(), ScanID: scanID, Type: rule.Type, CWE: rule.CWE,
-									Severity: severity, Confidence: confidence, Context: resMatch.Type,
-									URL: ep.URL, Parameter: cName + " (Cookie)",
-									Payload: payload, Evidence: evidence, CreatedAt: time.Now(),
-								},
-							}
-						}
-						mu.Unlock()
-					}
-
-					// [BẢN VÁ]: Giải phóng RAM lập tức
-					bodyBytes = nil
-					bodyStr = ""
-				}(cookieName, fVal, pLoad, xssCtx)
 			}
+		}
+	}()
+
+	results := executor.ExecuteFuzzJobs(ctx, jobs)
+
+	type bestVuln struct {
+		Confidence float64
+		Result     FuzzResult
+	}
+	bestMap := make(map[string]*bestVuln)
+
+	for res := range results {
+		key := fmt.Sprintf("%s_%s", res.Target.Type(), res.Target.Name())
+		if existing, ok := bestMap[key]; !ok || res.Detection.Confidence > existing.Confidence {
+			bestMap[key] = &bestVuln{Confidence: res.Detection.Confidence, Result: res}
 		}
 	}
 
-	// --- [PHASE 3: HEADER FUZZING] ---
-	for _, hName := range headerTargets {
-		if ctx.Err() != nil {
-			goto WaitAndReturn
+	var finalVulns []domain.Vulnerability
+	for _, bv := range bestMap {
+		res := bv.Result
+		var contextStr string
+		if ctxRaw, ok := res.ContextRaw.(XSSContext); ok {
+			// Hiển thị chuẩn mực: Reflected XSS (Ngữ cảnh: thuộc tính/văn bản/javascript...)
+			contextStr = fmt.Sprintf("Reflected XSS (Context: %s)", ctxRaw.Type)
 		}
 
-		probe := "AGPROBE_HEADER_" + uuid.New().String()[:8] + "<>\"'"
-		var xssCtx XSSContext
-		{
-			reqP, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-			setupXSSRequest(reqP, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u, "", nil)
-			reqP.Header.Set(hName, probe)
-			respP, errP := doRequestWithRetry(ctx, client, reqP, limiter)
-			if errP == nil && respP != nil {
-				pBody, _ := io.ReadAll(respP.Body)
-				respP.Body.Close()
-				bodyStr := toUTF8(pBody, respP.Header.Get("Content-Type"))
-				wireProbe := url.QueryEscape(probe)
-				xssCtx = isXSSReflected(bodyStr, probe, wireProbe)
-			}
+		var variant domain.VulnVariant
+		if res.Detection.Reason == ReasonXSSReflected {
+			variant = domain.VariantXSSReflected
+		} else {
+			variant = domain.VariantNone
 		}
 
-		// [BẢN VÁ KIẾN TRÚC]: Ép buộc Fuzzing nếu Probe có phản hồi, bất chấp bị encode hay không
-		if !xssCtx.Reflected {
-			continue
-		}
-
-		maxSecondary := opts.MaxSecondaryCapping
-		if maxSecondary <= 0 {
-			maxSecondary = 5
-		}
-		activePayloads := generateSmartPayloads(xssCtx, rule.Payloads, maxSecondary, rule.Encoders, rule.AntiContexts)
-
-		for _, pLoad := range activePayloads {
-			if ctx.Err() != nil {
-				goto WaitAndReturn
-			}
-
-			key := hName + "_header"
-			mu.Lock()
-			if bv, exists := bestVulns[key]; exists && bv.confidence >= 1.0 {
-				mu.Unlock()
-				continue
-			}
-			mu.Unlock()
-
-			fuzzVariants := GenerateFuzzValues("SafeText", pLoad, opts.Strategy)
-			for _, fVal := range fuzzVariants {
-				if ctx.Err() != nil {
-					goto WaitAndReturn
-				}
-				wg.Add(1)
-				go func(hName, finalValue, payload string, currentCtx XSSContext) {
-					defer wg.Done()
-					select {
-					case <-ctx.Done():
-						return
-					case sem <- struct{}{}:
-					}
-					defer func() { <-sem }()
-
-					req, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
-					setupXSSRequest(req, ep.Method, fuzzTargets, ep.PayloadFormat, allCookies, u, "", nil)
-					req.Header.Set(hName, finalValue)
-
-					resp, err := doRequestWithRetry(ctx, client, req, limiter)
-					if err != nil {
-						return
-					}
-
-					bodyBytes, _ := io.ReadAll(resp.Body)
-					contentType := resp.Header.Get("Content-Type")
-					resp.Body.Close()
-					bodyStr := toUTF8(bodyBytes, contentType)
-
-					isVuln := false
-					evidence := ""
-					severity := rule.Severity
-					confidence := 0.0
-
-					nosniff := strings.ToLower(resp.Header.Get("X-Content-Type-Options")) == "nosniff"
-					isJSON := strings.Contains(strings.ToLower(contentType), "json")
-					isXML := strings.Contains(strings.ToLower(contentType), "xml")
-
-					isInterestingContent := strings.Contains(strings.ToLower(contentType), "text/") ||
-						contentType == "" ||
-						((isJSON || isXML) && !nosniff)
-					resMatch := XSSContext{Type: "unknown"}
-					if isInterestingContent {
-						wirePayload := url.QueryEscape(payload)
-						resMatch = isXSSReflected(bodyStr, payload, wirePayload)
-						lowerPayload := strings.ToLower(payload)
-
-						if resMatch.Reflected && !resMatch.IsEntity {
-							if !currentCtx.InSafeTag || strings.Contains(lowerPayload, "</") {
-								isVuln = true
-								confidence = calculateConfidence(resMatch, resMatch.IsEscaped)
-								evidence = fmt.Sprintf("[Confidence: %.2f] Reflected XSS via Header (%s)", confidence, resMatch.Type)
-
-								if resMatch.Type == "event" || resMatch.Type == "javascript_protocol" || resMatch.Type == "broken_context" {
-									severity = "Critical"
-								} else {
-									severity = "High"
-								}
-							}
-						}
-					}
-
-					if isVuln {
-						mu.Lock()
-						key := hName + "_header"
-						existing, exists := bestVulns[key]
-						if !exists || confidence > existing.confidence {
-							bestVulns[key] = &bestVuln{
-								confidence: confidence,
-								vuln: domain.Vulnerability{
-									ID: uuid.New(), ScanID: scanID, Type: rule.Type, CWE: rule.CWE,
-									Severity: severity, Confidence: confidence, Context: resMatch.Type,
-									URL: ep.URL, Parameter: hName + " (Header)",
-									Payload: payload, Evidence: evidence, CreatedAt: time.Now(),
-								},
-							}
-						}
-						mu.Unlock()
-					}
-
-					// [BẢN VÁ]: Giải phóng RAM lập tức
-					bodyBytes = nil
-					bodyStr = ""
-				}(hName, fVal, pLoad, xssCtx)
-			}
-		}
+		finalVulns = append(finalVulns, domain.Vulnerability{
+			ID:         uuid.New(),
+			ScanID:     scanID,
+			Category:   domain.CategoryXSS,
+			Variant:    variant,
+			CWE:        rule.CWE,
+			Severity:   rule.Severity,
+			Confidence: res.Detection.Confidence,
+			Context:    contextStr,
+			URL:        ep.URL,
+			Parameter:  res.Target.Name() + " (" + string(res.Target.Type()) + ")",
+			Payload:    res.Payload,
+			Evidence:   res.Detection.Evidence,
+			CreatedAt:  time.Now(),
+		})
 	}
-
-WaitAndReturn:
-	wg.Wait()
-	for _, bv := range bestVulns {
-		vulns = append(vulns, bv.vuln)
-	}
-	return vulns
+	return finalVulns
 }
 
-func setupXSSRequest(req *http.Request, method string, params url.Values, format string, cookies map[string]string, u *url.URL, pName string, encoders []string) {
+func evaluateXSS(resp *http.Response, body []byte, rawPayload string, wirePayload string) *DetectionResult {
+	if resp == nil {
+		return nil
+	}
+
+	contentType := resp.Header.Get("Content-Type")
+	bodyStr := toUTF8(body, contentType)
+
+	ctLower := strings.ToLower(contentType)
+	if strings.Contains(ctLower, "image/") || strings.Contains(ctLower, "pdf") || strings.Contains(ctLower, "octet-stream") || strings.Contains(ctLower, "video/") || strings.Contains(ctLower, "audio/") {
+		return nil
+	}
+
+	evalCtx := isXSSReflected(bodyStr, rawPayload, wirePayload)
+
+	// lowerBody := strings.ToLower(bodyStr)
+	// lowerPayload := strings.ToLower(payload)
+
+	// // Kiểm tra xem payload có bị đổi hay escape không
+	// if strings.Contains(lowerBody, lowerPayload) {
+	// 	evalCtx.Reflected = true
+	// 	evalCtx.IsEscaped = false
+	// } else {
+	// 	escapedPayload := html.EscapeString(payload)
+	// 	if strings.Contains(lowerBody, strings.ToLower(escapedPayload)) {
+	// 		evalCtx.Reflected = true
+	// 		evalCtx.IsEscaped = true
+	// 	} else {
+	// 		evalCtx.Reflected = false
+	// 	}
+	// }
+
+	if !evalCtx.Reflected {
+		return nil
+	}
+
+	confidence := calculateConfidence(evalCtx)
+	if evalCtx.IsEscaped && confidence < 0.3 {
+		return nil
+	}
+
+	evidence := fmt.Sprintf("Reflected in %s", evalCtx.Type)
+	if evalCtx.IsEscaped {
+		evidence += " [Partially Escaped]"
+	}
+
+	return &DetectionResult{
+		IsVuln:     true,
+		Reason:     ReasonXSSReflected,
+		Confidence: confidence,
+		Evidence:   evidence,
+	}
+}
+
+func setupXSSRequest(req *http.Request, method string, params url.Values, format string, cookies map[string]string, u *url.URL) {
+	method = strings.ToUpper(method)
+	if method == "" {
+		method = "GET"
+	}
+	req.Method = method
 	req.Header.Set("User-Agent", util.GetRandomUserAgent())
 	req.Header.Set("Referer", u.String())
 	req.Header.Set("Origin", u.Scheme+"://"+u.Host)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-	// [BẢN VÁ]: Ép Go gửi Cookie Raw để không bị mất Session khi Payload có ký tự đặc biệt (như dấu ngoặc kép)
-	// Tránh lỗi "net/http: invalid byte '\"' in Cookie.Value; dropping invalid bytes"
-	var cookieParts []string
 	for k, v := range cookies {
-		cookieParts = append(cookieParts, fmt.Sprintf("%s=%s", k, v))
-	}
-	if len(cookieParts) > 0 {
-		req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
-	}
-
-	// [BẢN VÁ BENCHMARK]: Chuẩn hóa việc Fuzz bằng cách sử dụng chính url.Values để mã hóa,
-	// tránh việc nối chuỗi QueryEscape chay làm biến dạng payload.
-	finalParams := url.Values{}
-	for k, v := range params {
-		if len(v) == 0 {
-			continue
-		}
-		if k == pName {
-			fuzzedValue := ApplyEncoders(v[0], encoders)
-			finalParams.Set(k, fuzzedValue)
-		} else {
-			finalParams.Set(k, v[0])
-		}
+		req.AddCookie(&http.Cookie{Name: k, Value: v})
 	}
 
 	if strings.ToUpper(method) == "GET" {
-		req.URL.RawQuery = finalParams.Encode()
+		req.URL.RawQuery = params.Encode()
 	} else {
 		if format == domain.FormatJSON {
 			m := make(map[string]interface{})
-			for k, v := range finalParams {
+			for k, v := range params {
 				m[k] = v[0]
 			}
 			buffer := new(bytes.Buffer)
@@ -922,7 +599,7 @@ func setupXSSRequest(req *http.Request, method string, params url.Values, format
 			req.ContentLength = int64(buffer.Len())
 			req.Header.Set("Content-Type", "application/json")
 		} else {
-			bodyStr := finalParams.Encode()
+			bodyStr := params.Encode()
 			req.Body = io.NopCloser(strings.NewReader(bodyStr))
 			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(bodyStr)), nil }
 			req.ContentLength = int64(len(bodyStr))

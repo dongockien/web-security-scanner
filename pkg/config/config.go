@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"github.com/spf13/viper"
 )
 
@@ -22,12 +23,17 @@ type Config struct {
 	KafkaBrokers       string `mapstructure:"KAFKA_BROKERS"`
 	KafkaScanGroup     string `mapstructure:"KAFKA_SCAN_GROUP"`
 	KafkaEndpointGroup string `mapstructure:"KAFKA_ENDPOINT_GROUP"`
-	KafkaApiVulnGroup  string `mapstructure:"KAFKA_API_VULN_GROUP"`
+	KafkaAPIVulnGroup  string `mapstructure:"KAFKA_API_VULN_GROUP"`
 	KafkaPartitions    int    `mapstructure:"KAFKA_PARTITIONS"`
 	JWTSecret          string `mapstructure:"JWT_SECRET"`
+	SessionHMACKey     string `mapstructure:"SESSION_HMAC_KEY"`
 	WorkerPoolSize     int    `mapstructure:"WORKER_POOL_SIZE"`
+	PassivePoolSize    int    `mapstructure:"PASSIVE_POOL_SIZE"`
+	ActivePoolSize     int    `mapstructure:"ACTIVE_POOL_SIZE"`
+	DispatcherPoolSize int    `mapstructure:"DISPATCHER_POOL_SIZE"`
 	MaxConnsPerHost    int    `mapstructure:"MAX_CONNS_PER_HOST"`
 	DeduplicateHeaders bool   `mapstructure:"DEDUPLICATE_HEADERS"`
+	AllowInvalidTLS    bool   `mapstructure:"ALLOW_INVALID_TLS"`
 
 	RulesDir                 string `mapstructure:"RULES_DIR"`
 	DefaultRPS               int    `mapstructure:"DEFAULT_RPS"`
@@ -36,11 +42,14 @@ type Config struct {
 	DefaultCrawlDepth        int    `mapstructure:"DEFAULT_CRAWL_DEPTH"`
 	MaxCrawlDepth            int    `mapstructure:"MAX_CRAWL_DEPTH"`
 	MaxScanDuration          string `mapstructure:"MAX_SCAN_DURATION"`
+	LoginTimeout             string `mapstructure:"LOGIN_TIMEOUT"`
 	ProgressPollInterval     string `mapstructure:"PROGRESS_POLL_INTERVAL"`
-	MaxXssSafeCapping        int    `mapstructure:"MAX_XSS_SAFE_CAPPING"`
-	MaxSqliSafeCapping       int    `mapstructure:"MAX_SQLI_SAFE_CAPPING"`
+	MaxXSSSafeCapping        int    `mapstructure:"MAX_XSS_SAFE_CAPPING"`
+	MaxSQLiSafeCapping       int    `mapstructure:"MAX_SQLI_SAFE_CAPPING"`
 	MaxSecondaryCapping      int    `mapstructure:"MAX_SECONDARY_CAPPING"`
 	MetricsPort              string `mapstructure:"METRICS_PORT"`
+	TaskTimeout              string `mapstructure:"TASK_TIMEOUT"`
+	DBTimeout                string `mapstructure:"DB_TIMEOUT"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -59,6 +68,10 @@ func LoadConfig(path string) (*Config, error) {
 	err = viper.Unmarshal(&config)
 	if err != nil {
 		return nil, err
+	}
+
+	if config.SessionHMACKey == "" {
+		return nil, fmt.Errorf("FATAL: SESSION_HMAC_KEY is required but not set. The system refuses to start in order to prevent Credential leakage in Session Cache")
 	}
 
 	return &config, nil

@@ -39,7 +39,7 @@ func main() {
 	}
 	fmt.Printf("Trích xuất phiên quét: %s\n", scanID)
 
-	rows, err := db.Query("SELECT url, type FROM vulnerabilities WHERE scan_id = $1", scanID)
+	rows, err := db.Query("SELECT url, category as type FROM vulnerabilities WHERE scan_id = $1", scanID)
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -5,6 +5,8 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 )
 
@@ -33,7 +35,7 @@ func init() {
 		// [TÍNH NĂNG SINH TỬ]: Bỏ qua xác thực chứng chỉ SSL/TLS
 		// Cho phép quét các máy chủ nội bộ hoặc có chứng chỉ lỗi
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
+			InsecureSkipVerify: strings.ToLower(os.Getenv("ALLOW_INVALID_TLS")) != "false",
 			MinVersion:         tls.VersionTLS10,
 		},
 
@@ -56,6 +58,15 @@ func init() {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return http.ErrUseLastResponse // Dừng ở lần thứ 10
+			}
+			// Copy Cookie and Authorization headers to preserve session across redirects
+			if len(via) > 0 {
+				if cookie := via[0].Header.Get("Cookie"); cookie != "" {
+					req.Header.Set("Cookie", cookie)
+				}
+				if auth := via[0].Header.Get("Authorization"); auth != "" {
+					req.Header.Set("Authorization", auth)
+				}
 			}
 			return nil
 		},

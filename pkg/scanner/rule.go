@@ -25,9 +25,10 @@ type ScanOptions struct {
 	Strategy              string
 	MaxPayloads           int
 	DifferentialThreshold float64
-	MaxXssSafeCapping     int
-	MaxSqliSafeCapping    int
+	MaxXSSSafeCapping     int
+	MaxQLiSafeCapping    int
 	MaxSecondaryCapping   int
+	MaxConcurrency        int
 }
 
 // ApplyEncoders xử lý pipeline mã hóa linh hoạt dựa trên cấu hình JSON

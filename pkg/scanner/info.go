@@ -53,14 +53,14 @@ func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID 
 	}
 	respB, errB := client.Do(reqB)
 	if errB == nil {
-		bodyB, _ := io.ReadAll(respB.Body)
+		bodyB, _ := httpclient.ReadSafeResponseBody(respB)
 		respB.Body.Close()
 		bodyStrB := string(bodyB)
 
 		for _, sig := range rule.Signatures {
 				if strings.Contains(strings.ToLower(bodyStrB), strings.ToLower(sig)) {
 					vulns = append(vulns, domain.Vulnerability{
-						ID: uuid.New(), ScanID: scanID, Type: "info-disclosure-passive", CWE: rule.CWE,
+						ID: uuid.New(), ScanID: scanID, Category: domain.CategoryInfo, Variant: domain.VulnVariant("info-disclosure-passive"), CWE: rule.CWE,
 						Severity: "Medium", Confidence: 0.5, Context: "Baseline Reflection",
 						URL: ep.URL, Parameter: "N/A (Passive)", Payload: "Baseline",
 						Evidence: "Phát hiện dấu hiệu rò rỉ trên trang gốc: " + sig, CreatedAt: time.Now(),
@@ -112,12 +112,12 @@ func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID 
 					req, _ := http.NewRequestWithContext(ctx, ep.Method, baseURL, nil)
 					setupInfoRequest(req, ep.Method, pValues, ep.PayloadFormat, allCookies, u)
 
-					resp, err := doRequestWithRetry(ctx, client, req, limiter)
+					resp, err := doRequestWithRetry(ctx, client, req, limiter, RetryPolicy{Mode: RetryBestEffort, MaxAttempts: 3})
 					if err != nil {
 						return
 					}
 
-					bodyBytes, _ := io.ReadAll(resp.Body)
+					bodyBytes, _ := httpclient.ReadSafeResponseBody(resp)
 					resp.Body.Close()
 					bodyStr := string(bodyBytes)
 
@@ -131,7 +131,7 @@ func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID 
 
 							mu.Lock()
 							vulns = append(vulns, domain.Vulnerability{
-								ID: uuid.New(), ScanID: scanID, Type: rule.Type, CWE: rule.CWE,
+								ID: uuid.New(), ScanID: scanID, Category: domain.CategoryInfo, Variant: domain.VulnVariant(rule.Type), CWE: rule.CWE,
 								Severity: rule.Severity, Confidence: 0.9, Context: "Fuzzed Parameter Reflection",
 								URL: ep.URL, Parameter: param, Payload: payload,
 								Evidence: "Phát hiện rò rỉ thông tin qua Payload: " + sig, CreatedAt: time.Now(),
@@ -151,17 +151,13 @@ func CheckInformationDisclosure(ctx context.Context, ep domain.Endpoint, scanID 
 
 func setupInfoRequest(req *http.Request, method string, params url.Values, format string, cookies map[string]string, u *url.URL) {
 	req.Header.Set("User-Agent", util.GetRandomUserAgent())
-	req.Header.Set("Connection", "close")
+	// [BẢN VÁ CRITICAL]: Xóa dòng req.Header.Set("Connection", "close") để cho phép TCP Keep-Alive
 	req.Header.Set("Referer", u.String())
 	req.Header.Set("Origin", u.Scheme+"://"+u.Host)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-	var cookieParts []string
 	for k, v := range cookies {
-		cookieParts = append(cookieParts, k+"="+v)
-	}
-	if len(cookieParts) > 0 {
-		req.Header.Set("Cookie", strings.Join(cookieParts, "; "))
+		req.AddCookie(&http.Cookie{Name: k, Value: v})
 	}
 
 	if strings.ToUpper(method) == "GET" {

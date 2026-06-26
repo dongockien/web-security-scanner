@@ -1,4 +1,4 @@
-﻿package metrics
+package metrics
 
 import (
 	"github.com/prometheus/client_golang/prometheus"
@@ -51,5 +51,98 @@ var (
 		Name: "dast_outbox_publish_retries_total",
 		Help: "Tổng số lần Outbox Worker phải retry publish Kafka",
 	})
+
+	// 4. Metrics Observability (Phase 2A & 2B)
+	DBSaveFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_db_save_failures_total",
+		Help: "Tổng số lần lưu trạng thái vào DB thất bại",
+	})
+
+	TaskRetryTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "scanner_task_retry_total",
+		Help: "Tổng số lần retry task do lỗi",
+	}, []string{"workload"})
+
+	ScanDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "scanner_task_duration_seconds",
+		Help:    "Thời gian hoàn thành một task scan",
+		Buckets: prometheus.DefBuckets,
+	}, []string{"workload"})
+
+	HeartbeatFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_heartbeat_failures_total",
+		Help: "Tổng số lần ghi heartbeat thất bại",
+	})
+
+	LeaseLostTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_lease_lost_total",
+		Help: "Tổng số lần bị mất lease",
+	})
+
+	WorkerPanicsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_worker_panics_total",
+		Help: "Tổng số lần worker bị panic",
+	})
+
+	DBWriteDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "scanner_db_write_duration_seconds",
+		Help:    "Thời gian ghi dữ liệu vào DB",
+		Buckets: prometheus.DefBuckets,
+	})
+
+	// Gauges
+	PendingTasks = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "scanner_pending_tasks",
+		Help: "Số lượng task đang chờ xử lý",
+	}, []string{"workload"})
+
+	ProcessingTasks = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "scanner_processing_tasks",
+		Help: "Số lượng task đang được xử lý",
+	}, []string{"workload"})
+
+	RetryQueueSize = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "scanner_retry_queue_size",
+		Help: "Kích thước hàng đợi retry",
+	}, []string{"workload"})
+
+	// 5. Metrics Vận hành Chuyên sâu (Phase 2C)
+	HeartbeatLatencySeconds = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "scanner_heartbeat_latency_seconds",
+		Help:    "Thời gian (độ trễ) khi thực hiện ghi heartbeat xuống DB",
+		Buckets: []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5},
+	})
+
+	OutboxPendingTotal = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "scanner_outbox_pending_total",
+		Help: "Tổng số lượng outbox event đang chờ đẩy đi Kafka",
+	})
+
+	TaskStuckTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_task_stuck_total",
+		Help: "Số lượng task bị treo (stuck) không bao giờ hoàn thành",
+	})
+
+	OrphanRecoveredTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_orphan_recovered_total",
+		Help: "Số lượng orphan task (task mồ côi bị sập do chết worker) được phục hồi",
+	})
+
+	LeaseRenewFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "scanner_lease_renew_failures_total",
+		Help: "Tổng số lần Worker thất bại khi cố gắng gia hạn Lease",
+	})
+
+	RetryBackoffSeconds = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "scanner_retry_backoff_seconds",
+		Help:    "Thời gian chờ (backoff delay) được áp dụng khi schedule retry",
+		Buckets: []float64{1, 5, 15, 30, 60, 120, 300},
+	})
+
+	TaskQueueLatencySeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "scanner_task_queue_latency_seconds",
+		Help:    "Thời gian trễ từ khi Task được Enqueue cho đến khi Worker bắt đầu xử lý",
+		Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 300},
+	}, []string{"workload"})
 )
 

@@ -15,17 +15,18 @@ import (
 	"github.com/dongockien/web-security-scanner/internal/infrastructure/publisher"
 	"github.com/dongockien/web-security-scanner/internal/infrastructure/queue"
 	"github.com/dongockien/web-security-scanner/internal/worker"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-
 	"github.com/dongockien/web-security-scanner/internal/worker/engine"
 	"github.com/dongockien/web-security-scanner/internal/worker/orchestrator"
 	"github.com/dongockien/web-security-scanner/internal/worker/outbox"
 	"github.com/dongockien/web-security-scanner/pkg/config"
+	"github.com/dongockien/web-security-scanner/pkg/distributedlock"
 	"github.com/dongockien/web-security-scanner/pkg/kafka"
 	"github.com/dongockien/web-security-scanner/pkg/logger"
 	"github.com/dongockien/web-security-scanner/pkg/postgres"
 	"github.com/dongockien/web-security-scanner/pkg/redis"
 	"github.com/dongockien/web-security-scanner/pkg/util"
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 )
 
@@ -84,14 +85,19 @@ func main() {
 	resultProcessor := orchestrator.NewResultProcessor(scanRepo, vulnPublisher)
 	taskQueue := queue.NewKafkaEndpointJobQueue(producer, "endpoint-jobs")
 	orch := orchestrator.NewScanOrchestrator(scanRepo, resultProcessor, taskQueue, cfg)
-	endpointWorkerHandler := worker.NewEndpointConsumerHandler(orch, cfg.WorkerPoolSize)
+	endpointWorkerHandler := worker.NewEndpointConsumerHandler(orch, cfg)
+	endpointWorkerHandler.Start()
+	defer endpointWorkerHandler.Stop()
 
 	scanGroup := cfg.KafkaScanGroup
 	if scanGroup == "" {
 		scanGroup = "scan-worker-group"
 	}
 	// Consumer cho Scan Jobs (Crawler/Orchestrator)
-	consumer, err := kafka.NewConsumer([]string{cfg.KafkaBrokers}, scanGroup)
+	consumer, err := kafka.NewConsumer([]string{cfg.KafkaBrokers}, scanGroup, &kafka.ConsumerOptions{
+		SessionTimeout:    30 * time.Second, // Low latency
+		MaxProcessingTime: 2 * time.Minute,
+	})
 	if err != nil {
 		logger.Log.Fatal("Failed to init Kafka Consumer", zap.Error(err))
 	}
@@ -102,7 +108,11 @@ func main() {
 		endpointGroup = "endpoint-worker-group"
 	}
 	// Consumer cho Endpoint Jobs (Fuzzer/Micro-tasks)
-	endpointConsumer, err := kafka.NewConsumer([]string{cfg.KafkaBrokers}, endpointGroup)
+	endpointConsumer, err := kafka.NewConsumer([]string{cfg.KafkaBrokers}, endpointGroup, &kafka.ConsumerOptions{
+		SessionTimeout:    45 * time.Second, // High throughput
+		MaxProcessingTime: 10 * time.Minute,
+		FetchMax:          5 * 1024 * 1024, // 5MB
+	})
 	if err != nil {
 		logger.Log.Fatal("Failed to init Endpoint Kafka Consumer", zap.Error(err))
 	}
@@ -123,25 +133,178 @@ func main() {
 	relayWorker := outbox.NewRelayWorker(scanRepo, producer)
 	go relayWorker.Run(ctx)
 
-	// [BẢN VÁ ORCHESTRATION]: Khởi chạy background daemon để hồi sinh zombie tasks (Zombie Task Recovery)
+	// // [PHASE 2D]: Khởi chạy Completion Controller (Stateless & Event-driven Reconciliation)
+	// completionController := orchestrator.NewCompletionController(scanRepo, redis.Client, producer)
+	// go completionController.Run(ctx)
+
+	// // [BẢN VÁ ORCHESTRATION]: Khởi chạy background daemon để hồi sinh zombie tasks (Zombie Task Recovery) và xử lý Requeue.
+	// go func() {
+	// 	ticker := time.NewTicker(10 * time.Second) // BẢN VÁ: Tăng tốc độ Sweeper để Recovery nhanh hơn
+	// 	defer ticker.Stop()
+	// 	for {
+	// 		select {
+	// 		case <-ctx.Done():
+	// 			return
+	// 		case <-ticker.C:
+	// 			// [CHUẨN DOANH NGHIỆP - CLEAN CODE]: Không dùng Magic Number. Lấy TaskTimeout từ cấu hình và cộng thêm thời gian ân hạn (Grace Period)
+	// 			taskTimeoutStr := cfg.TaskTimeout
+	// 			if taskTimeoutStr == "" {
+	// 				taskTimeoutStr = "30m"
+	// 			}
+	// 			taskTimeoutDuration, err := time.ParseDuration(taskTimeoutStr)
+	// 			if err != nil {
+	// 				taskTimeoutDuration = 30 * time.Minute
+	// 			}
+
+	// 			// [CHUẨN DOANH NGHIỆP]: Cộng thêm 5 phút ân hạn (grace period)
+	// 			zombieThresholdSec := int(taskTimeoutDuration.Seconds()) + 300
+
+	// 			// Thực thi tìm và giải cứu các zombie tasks bị treo
+	// 			tasks, err := scanRepo.ResetZombieTasks(ctx, zombieThresholdSec)
+	// 			if err != nil {
+	// 				l.Error("❌ [Recovery] Lỗi khi giải cứu zombie tasks", zap.Error(err))
+	// 			} else if len(tasks) > 0 {
+	// 				l.Info("🛠️ [Recovery] Đã phát hiện và phục hồi các zombie tasks bị treo. Sẽ được xử lý bằng retry schedule.", zap.Int("count", len(tasks)))
+	// 			}
+
+	// 			// [CHUẨN DOANH NGHIỆP]: Thời gian chờ trong Queue an toàn bằng 2 lần Task Timeout (tránh requeue vội vã)
+	// 			queueWaitMins := int(taskTimeoutDuration.Minutes()) * 2
+
+	// 			// Thực thi tìm và schedule các task retry đến hạn (Exponential Backoff)
+	// 			scheduledTasks, err := scanRepo.RequeueScheduledTasks(ctx, 1000, queueWaitMins) // Tăng batch size
+	// 			if err != nil {
+	// 				l.Error("❌ [Recovery] Lỗi khi xử lý retry scheduled tasks", zap.Error(err))
+	// 			} else if len(scheduledTasks) > 0 {
+	// 				l.Info("🛠️ [Recovery] Đã enqueue lại các task retry/pending bị mất", zap.Int("count", len(scheduledTasks)))
+	// 			}
+	// 		}
+	// 	}
+	// }()
+
+// =========================================================================
+	// [PRODUCTION-READY LEADER ELECTION V3] 
+	// Chỉ 1 Worker duy nhất (Leader) được quyền chạy Controller và TaskSweeper
+	// =========================================================================
 	go func() {
-		ticker := time.NewTicker(1 * time.Minute)
-		defer ticker.Stop()
+		lockMgr := distributedlock.NewLockManager(redis.Client)
+		leaderKey := "global:daemons:leader"
+		
+		host, _ := os.Hostname()
+		if host == "" { host = "unknown-node" }
+		workerIdentity := fmt.Sprintf("%s-%s", host, uuid.NewString()[:8])
+
 		for {
+			lease, err := lockMgr.Acquire(ctx, leaderKey, workerIdentity, 60*time.Second)
+
+			if err == nil && lease != nil {
+				l.Info("👑 [LEADER ELECTION] Đã giành được quyền LEADER!", zap.String("worker", workerIdentity))
+
+				// [FIX BUG 2]: Bọc vào hàm ẩn danh để đảm bảo TẤT CẢ defer (gồm Stop Ticker) được gọi khi thoái vị
+				func() {
+					leaderCtx, cancelLeader := context.WithCancel(ctx)
+					defer cancelLeader() // Luôn dọn dẹp khi thoát khỏi hàm ẩn danh
+
+					var leaderWg sync.WaitGroup
+
+					// 1. DAEMON: Completion Controller
+					leaderWg.Add(1)
+					go func() {
+						defer leaderWg.Done()
+						defer func() {
+							if r := recover(); r != nil {
+								l.Error("🚨 [PANIC] CompletionController sập!", zap.Any("recover", r))
+								cancelLeader() // Ép thoái vị
+							}
+						}()
+						compCtrl := orchestrator.NewCompletionController(scanRepo, redis.Client, producer)
+						compCtrl.Run(leaderCtx)
+					}()
+
+					// 2. DAEMON: Task Sweeper
+					leaderWg.Add(1)
+					go func() {
+						defer leaderWg.Done()
+						defer func() {
+							if r := recover(); r != nil {
+								l.Error("🚨 [PANIC] TaskSweeper sập!", zap.Any("recover", r))
+								cancelLeader() // Ép thoái vị
+							}
+						}()
+
+						ticker := time.NewTicker(10 * time.Second)
+						defer ticker.Stop() // Sẽ được dọn dẹp sạch sẽ khi cancelLeader kích hoạt return
+						
+						for {
+							select {
+							case <-leaderCtx.Done():
+								return
+							case <-ticker.C:
+								taskTimeoutStr := cfg.TaskTimeout
+								if taskTimeoutStr == "" { taskTimeoutStr = "30m" }
+								taskTimeoutDuration, _ := time.ParseDuration(taskTimeoutStr)
+
+								// [FIX BUG 3]: Trả lại +300 (5 phút ân hạn) an toàn
+								zombieThresholdSec := int(taskTimeoutDuration.Seconds()) + 300
+								tasks, err := scanRepo.ResetZombieTasks(leaderCtx, zombieThresholdSec)
+								if err != nil {
+									l.Error("❌ [Recovery] Lỗi giải cứu zombie", zap.Error(err))
+								} else if len(tasks) > 0 {
+									l.Info("🛠️ [Recovery] Đã phục hồi zombie tasks", zap.Int("count", len(tasks)))
+								}
+
+								// [FIX BUG 4]: Trả lại timeout * 2
+								queueWaitMins := int(taskTimeoutDuration.Minutes()) * 2
+								if queueWaitMins <= 0 { queueWaitMins = 1 }
+								scheduledTasks, err := scanRepo.RequeueScheduledTasks(leaderCtx, 1000, queueWaitMins)
+								if err != nil {
+									l.Error("❌ [Recovery] Lỗi requeue task", zap.Error(err))
+								} else if len(scheduledTasks) > 0 {
+									l.Info("🛠️ [Recovery] Đã đưa task về lại hàng đợi", zap.Int("count", len(scheduledTasks)))
+								}
+							}
+						}
+					}()
+
+					// 3. HEARTBEAT
+					heartbeatTicker := time.NewTicker(20 * time.Second)
+					defer heartbeatTicker.Stop() // An toàn tuyệt đối, không còn memory leak
+
+					for {
+						select {
+						case <-ctx.Done(): // Worker tắt máy (Ctrl+C)
+							l.Info("🛑 Worker đang tắt, trả lại ngai vàng Leader...")
+							cancelLeader()
+							leaderWg.Wait()
+							lockMgr.Release(context.Background(), lease)
+							return
+						case <-leaderCtx.Done(): // Bị Panic bên trong Daemon
+							l.Warn("🛑 Leader Context bị hủy, thoái vị...")
+							leaderWg.Wait()
+							lockMgr.Release(context.Background(), lease)
+							return // Thoát hàm ẩn danh
+						case <-heartbeatTicker.C:
+							refreshed, _ := lockMgr.Refresh(ctx, lease, 60*time.Second)
+							if !refreshed {
+								l.Warn("🚨 [LEADER] Refresh Lock thất bại. Thoái vị!")
+								cancelLeader()
+								leaderWg.Wait()
+								return // Thoát hàm ẩn danh
+							}
+						}
+					}
+				}() // Thực thi hàm ẩn danh
+			}
+
+			// Chế độ Follower
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
-				// Thực thi tìm và giải cứu các zombie tasks bị treo
-				tasks, err := scanRepo.ResetZombieTasks(ctx, 120)
-				if err != nil {
-					l.Error("❌ [Recovery] Lỗi khi giải cứu zombie tasks", zap.Error(err))
-				} else if len(tasks) > 0 {
-					l.Info("🛠️ [Recovery] Đã phát hiện và phục hồi các zombie tasks bị treo (Transactional Outbox sẽ tự động phát tán lại)", zap.Int("count", len(tasks)))
-				}
+			case <-time.After(10 * time.Second):
 			}
 		}
 	}()
+	// =========================================================================
+
 
 	var wg sync.WaitGroup
 	wg.Add(2)

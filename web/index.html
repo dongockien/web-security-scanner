@@ -1399,10 +1399,16 @@
         }
 
         // 3. QUẢN LÝ TIẾN TRÌNH NGẦM
-        function startGlobalTimers() {
+            function startGlobalTimers() {
             stopAllTimers();
 
             trendInterval = setInterval(() => {
+                // Render Chart.js theo cơ chế Batching (Giảm tải CPU)
+                if (pendingChartUpdate && severityChart) {
+                    severityChart.update();
+                    pendingChartUpdate = false;
+                }
+
                 const statusText = document.getElementById('stat-worker') ? document.getElementById('stat-worker').innerText : "";
                 if (jwtToken !== "" && activeScanId !== null && statusText.includes('SCANNING')) {
                     const currentRate = Math.max(0, vulnCounter - lastVulnCountForTrend);
@@ -1419,6 +1425,8 @@
                     trendChart.update();
                 }
             }, 2000);
+
+            // Giữ nguyên đoạn code goroutineInterval ở bên dưới
 
             goroutineInterval = setInterval(async () => {
                 if (jwtToken !== "") {
@@ -1755,91 +1763,115 @@
             }
         }
         // WebSocket stream trimming
-        function trimLogs() {
+ function trimLogs() {
             const container = document.getElementById('live-logs');
             if (container.children.length > 300) {
-                // Keep the first child (empty state) if exists, else remove children from top
                 const startIdx = container.querySelector('#empty-state') ? 1 : 0;
+                
                 while (container.children.length > 300) {
-                    container.removeChild(container.children[startIdx]);
+                    const nodeToRemove = container.children[startIdx];
+                    if (!nodeToRemove) break;
+                    
+                    // [BẢN VÁ MEMORY LEAK]: Dọn dẹp Dictionary Tracker (Map Eviction)
+                    const idToRemove = nodeToRemove.id;
+                    for (const signature in logTracker) {
+                        if (logTracker[signature].id === idToRemove) {
+                            delete logTracker[signature];
+                            break;
+                        }
+                    }
+                    container.removeChild(nodeToRemove);
                 }
             }
         }
 
+        let pendingChartUpdate = false;
         function processWsQueue() {
             if (wsQueue.length === 0) { isQueueRunning = false; return; }
 
+            // Lấy ra 5 sự kiện mỗi khung hình để tránh treo trình duyệt (Backpressure handling)
             const batch = wsQueue.splice(0, 5);
             const logsContainer = document.getElementById('live-logs');
             
             try {
                 batch.forEach(event => {
+                    const evType = String(event.category || event.type || "UNKNOWN").toUpperCase();
+
+                    // =========================================================
+                    // [BẢN VÁ 1]: BẮT VÀ XỬ LÝ RIÊNG LUỒNG SYSTEM & PROGRESS
+                    // =========================================================
+                    if (evType === 'SYSTEM-STATUS') {
+                        if (event.message === 'COMPLETED' || event.message === 'ABORTED' || event.message === 'timeout') {
+                            const msg = event.message.toUpperCase();
+                            toggleScanButton(false);
+                            const btnLive = document.getElementById('btn-terminate-live');
+                            if (btnLive) btnLive.classList.add('hidden');
+                            
+                            const statWorker = document.getElementById('stat-worker');
+                            statWorker.innerText = msg;
+                            statWorker.className = msg === 'COMPLETED' ? 
+                                'text-xl font-black text-emerald-400 uppercase tracking-widest leading-none mt-2' : 
+                                'text-xl font-black text-orange-400 uppercase tracking-widest leading-none mt-2';
+                            
+                            const emptyState = document.getElementById('empty-state');
+                            if (emptyState) {
+                                emptyState.innerHTML = `<div class="text-slate-500 text-[10px] font-bold uppercase tracking-widest">Session ${msg}</div>`;
+                                emptyState.style.display = 'flex';
+                            }
+                            Toast.fire({ icon: msg === 'COMPLETED' ? 'success' : 'info', title: `Scan ${msg}` });
+                        }
+                        return; // Ngắt luồng, không cho xuống lưới Lỗ hổng
+                    }
+
+                    if (evType === 'SCAN-PROGRESS') {
+                        // Tách phần trăm từ tin nhắn (VD: "16/60 Tasks (26.67%)")
+                        const progressMatch = event.message.match(/\(([\d.]+)%\)/);
+                        if (progressMatch) {
+                            const pct = progressMatch[1];
+                            const statWorker = document.getElementById('stat-worker');
+                            if (statWorker && statWorker.innerText.includes('SCANNING')) {
+                                statWorker.innerHTML = `SCANNING <span class="text-sm text-blue-300/80 ml-1">(${pct}%)</span>`;
+                            }
+                        }
+                        return; // Ngắt luồng, giải quyết triệt để lỗi báo ảo Info
+                    }
+
+                    // =========================================================
+                    // XỬ LÝ LUỒNG LỖ HỔNG (VULNERABILITIES)
+                    // =========================================================
                     const emptyState = document.getElementById('empty-state');
                     if (emptyState) emptyState.style.display = 'none';
 
                     vulnCounter++;
                     document.getElementById('stat-vulns').innerText = vulnCounter;
 
-                    const sev = event.severity.toLowerCase();
+                    const sev = (event.severity || 'info').toLowerCase();
                     let theme = { border: 'border-slate-700', text: 'text-slate-400', bg: 'bg-slate-850/50' };
-                    if (sev === 'critical') theme = { border: 'border-red-900/60', text: 'text-red-400', bg: 'bg-red-950/20' };
-                    else if (sev === 'high') theme = { border: 'border-orange-800/60', text: 'text-orange-400', bg: 'bg-orange-950/10' };
+                    if (sev === 'critical') theme = { border: 'border-purple-900/60', text: 'text-purple-400', bg: 'bg-purple-950/20' };
+                    else if (sev === 'high') theme = { border: 'border-red-900/60', text: 'text-red-400', bg: 'bg-red-950/20' };
                     else if (sev === 'medium') theme = { border: 'border-yellow-700/60', text: 'text-yellow-400', bg: 'bg-yellow-950/10' };
                     else if (sev === 'low') theme = { border: 'border-blue-700/60', text: 'text-blue-400', bg: 'bg-blue-900/10' };
-                    else if (sev === 'info') theme = { border: 'border-slate-700', text: 'text-slate-300', bg: 'bg-slate-800/30' };
 
-                    const safeUrl = escapeHTML(event.url);
-                    const safeType = escapeHTML(event.type.toUpperCase());
-                    const safeMessage = escapeHTML(event.message);
+                    const safeUrl = escapeHTML(event.url || "");
+                    const safeType = escapeHTML(evType);
+                    const safeMessage = escapeHTML(event.message || "");
 
-                    // [FIX SYSTEM STATUS]: Tắt nút quay và báo hoàn thành
-                    if (event.type === 'system-status') {
-                        if (event.message === 'COMPLETED' || event.message === 'ABORTED') {
-                            toggleScanButton(false);
-                            const btnLive = document.getElementById('btn-terminate-live');
-                            if (btnLive) btnLive.classList.add('hidden');
-                            
-                            const statWorker = document.getElementById('stat-worker');
-                            statWorker.innerText = event.message;
-                            statWorker.className = event.message === 'COMPLETED' ? 
-                                'text-xl font-black text-emerald-400 uppercase tracking-widest leading-none mt-2' : 
-                                'text-xl font-black text-orange-400 uppercase tracking-widest leading-none mt-2';
-                            
-                            const emptyState = document.getElementById('empty-state');
-                            if (emptyState) {
-                                emptyState.innerHTML = `<div class="text-slate-500 text-[10px] font-bold uppercase tracking-widest">Session ${event.message}</div>`;
-                                emptyState.style.display = 'flex';
-                            }
-                            
-                            Toast.fire({ icon: event.message === 'COMPLETED' ? 'success' : 'info', title: `Scan ${event.message}` });
-                        }
-                        return; 
-                    }
-
-                    // [BẢN VÁ ENTERPRISE 2.0]: Nhóm lỗi "Sắc nét" (Refined Deduplication)
-                    let currentSignature = `${sev}_${event.type}_${event.url}`;
-                    const isPassive = PASSIVE_TYPES.some(t => event.type.toLowerCase().includes(t));
+                    let currentSignature = `${sev}_${evType}_${event.url}`;
+                    const isPassive = PASSIVE_TYPES.some(t => evType.toLowerCase().includes(t));
                     
                     if (!event.parameter && isPassive) {
                         try {
                             const safeEvidence = unescape(encodeURIComponent(event.evidence || ''));
-                            const evidenceHash = btoa(safeEvidence).substring(0, 8);
-                            currentSignature = `${sev}_${event.type}_${evidenceHash}`;
-                        } catch (e) {
-                            console.warn("[Deduplication] Failed to hash evidence:", e);
-                        }
+                            currentSignature = `${sev}_${evType}_${btoa(safeEvidence).substring(0, 8)}`;
+                        } catch (e) {}
                     }
 
+                    // Tối ưu hóa DOM Manipulation
                     if (logTracker[currentSignature]) {
                         logTracker[currentSignature].count++;
                         const oldTitle = document.getElementById(logTracker[currentSignature].id + '-title');
                         if (oldTitle) {
                             oldTitle.innerHTML = `<span class="bg-indigo-600/80 border border-indigo-500/50 text-white px-1.5 py-0.5 rounded text-[9px] mr-2 shadow-sm font-bold animate-pulse">x${logTracker[currentSignature].count}</span> ${safeType}`;
-                            const block = document.getElementById(logTracker[currentSignature].id);
-                            if (block) {
-                                block.classList.add('border-indigo-500/50', 'bg-indigo-900/10');
-                                setTimeout(() => block.classList.remove('border-indigo-500/50', 'bg-indigo-900/10'), 300);
-                            }
                         }
                     } else {
                         const newId = `log-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
@@ -1849,18 +1881,18 @@
                         if (sev === 'low' || sev === 'info') {
                             logHTML = `
                             <div id="${newId}" class="flex items-center gap-3 p-2 bg-slate-900/50 border-l-2 ${theme.border} mb-1.5 log-enter text-[10px] hover:bg-slate-800/80 transition-colors rounded-r-md border border-y-slate-800 border-r-slate-800">
-                                <span class="px-1.5 py-0.5 rounded font-bold uppercase ${theme.text} ${theme.bg}">${event.severity}</span>
-                                <span id="${newId}-title" class="text-slate-300 font-bold truncate w-28 tracking-wide flex items-center" title="${safeType}">${safeType}</span>
+                                <span class="px-1.5 py-0.5 rounded font-bold uppercase ${theme.text} ${theme.bg}">${sev}</span>
+                                <span id="${newId}-title" class="text-slate-300 font-bold truncate w-32 tracking-wide flex items-center" title="${safeType}">${safeType}</span>
                                 <span class="text-slate-500 font-mono truncate flex-1 opacity-80">${safeUrl}</span>
                             </div>`;
-                        } else {
+                            } else {
                             logHTML = `
                             <div id="${newId}" class="p-3 bg-slate-900/40 border-l-4 ${theme.border} mb-3 log-enter hover:bg-slate-800/60 transition-all rounded-r-lg border-y border-r border-slate-800/50 shadow-lg">
                                 <div class="flex justify-between items-start mb-2">
                                     <div class="flex items-center gap-2">
-                                        <span class="px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-tighter ${theme.text} ${theme.bg} border ${theme.border}">${event.severity}</span>
+                                        <span class="px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-tighter ${theme.text} ${theme.bg} border ${theme.border}">${sev}</span>
                                         <span id="${newId}-title" class="text-xs font-bold text-slate-100 tracking-tight" title="${safeType}">${safeType}</span>
-                                        ${event.cwe ? `<a href="https://cwe.mitre.org/data/definitions/${event.cwe.replace('CWE-', '')}.html" target="_blank" class="px-1.5 py-0.5 rounded text-[8px] font-bold bg-slate-800 text-slate-500 border border-slate-700/50 hover:text-blue-400 hover:border-blue-500/30 transition-colors uppercase tracking-tighter">🔗 ${event.cwe}</a>` : ''}
+                                        ${event.cwe ? `<a href="https://cwe.mitre.org/data/definitions/${event.cwe.replace('CWE-', '')}.html" target="_blank" class="px-1.5 py-0.5 rounded text-[8px] font-bold bg-slate-800 text-slate-500 border border-slate-700/50 hover:text-blue-400 transition-colors uppercase tracking-tighter">🔗 ${event.cwe}</a>` : ''}
                                     </div>
                                     <span class="text-[9px] text-slate-500 font-mono">${new Date().toLocaleTimeString()}</span>
                                 </div>
@@ -1871,36 +1903,43 @@
                                         ${event.parameter ? `<span class="text-[9px] uppercase font-bold text-slate-500 tracking-widest">Param: <span class="text-slate-300 font-mono">[${escapeHTML(event.parameter)}]</span></span>` : ''}
                                         ${event.context ? `<span class="bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded text-[8px] font-bold border border-slate-700/50 uppercase tracking-tighter">Ctx: ${escapeHTML(event.context)}</span>` : ''}
                                     </div>
-                                    ${event.payload && event.payload !== 'N/A' ? `<div class="bg-[#060a13] p-2 rounded-md text-[10px] font-mono text-red-400/90 break-all border border-slate-800/80 leading-relaxed shadow-inner">${escapeHTML(event.payload)}</div>` : ''}
+                                    ${event.payload && event.payload !== 'N/A' ? `<div class="bg-[#060a13] p-2 rounded-md text-[10px] font-mono text-red-400/90 break-all border border-slate-800/80 shadow-inner">${escapeHTML(event.payload)}</div>` : ''}
                                 </div>
-                                <div class="flex justify-between items-center bg-[#060a13] p-2 rounded-md border border-slate-800/80">
+                                <div class="flex justify-between items-center bg-[#060a13] p-2 rounded-md border border-slate-800/80 mt-2">
                                     <div class="text-[9px] font-mono text-blue-400/70 truncate flex-1" title="${safeUrl}">LOC: ${safeUrl}</div>
                                     <div class="flex gap-3 ml-4">
-                                        <a href="https://google.com/search?q=remediation+${event.type}+${event.cwe}" target="_blank" class="text-[8px] font-bold text-slate-500 hover:text-slate-300 uppercase tracking-widest flex items-center gap-1 transition-colors">Google Fix</a>
+                                        <a href="https://google.com/search?q=remediation+${evType}+${event.cwe}" target="_blank" class="text-[8px] font-bold text-slate-500 hover:text-slate-300 uppercase tracking-widest flex items-center gap-1 transition-colors">Google Fix</a>
                                         <div class="w-px h-2.5 bg-slate-800 self-center"></div>
                                         <a href="https://cwe.mitre.org/data/definitions/${(event.cwe || '200').replace('CWE-', '')}.html" target="_blank" class="text-[8px] font-black text-emerald-500/70 hover:text-emerald-400 uppercase tracking-widest flex items-center gap-1 transition-colors">MITRE Guide</a>
                                     </div>
                                 </div>
                             </div>`;
                         }
-                        const row = document.createElement('div');
-                        row.innerHTML = logHTML;
-                        const rowEl = row.firstElementChild;
+
+                        // Sử dụng DocumentFragment để tránh Reflow DOM liên tục
+                        const tempDiv = document.createElement('div');
+                        tempDiv.innerHTML = logHTML;
+                        const rowEl = tempDiv.firstElementChild;
+
                         if (isLogsPaused) pausedLogsBuffer.push(rowEl);
-                        else { logsContainer.appendChild(rowEl); logsContainer.scrollTop = logsContainer.scrollHeight; }
+                        else { 
+                            logsContainer.appendChild(rowEl); 
+                            logsContainer.scrollTop = logsContainer.scrollHeight; 
+                        }
                     }
 
                     if (seenVulnTypes[sev]) {
-                        seenVulnTypes[sev].add(event.type.toUpperCase());
+                        seenVulnTypes[sev].add(safeType);
                         const descEl = document.getElementById(`leg-desc-${sev}`);
                         if (descEl) descEl.innerText = Array.from(seenVulnTypes[sev]).join(', ');
                     }
+
                     trimLogs();
 
                     if (chartData.hasOwnProperty(sev)) {
                         chartData[sev]++;
                         severityChart.data.datasets[0].data = [chartData.critical, chartData.high, chartData.medium, chartData.low, chartData.info];
-                        severityChart.update();
+                        pendingChartUpdate = true; // Bật cờ, không gọi update() liên tục
                         document.getElementById('chart-total').innerText = vulnCounter;
                         const countEl = document.getElementById(`leg-count-${sev}`);
                         if (countEl) countEl.innerText = chartData[sev];
@@ -2061,7 +2100,9 @@
                         toggleScanButton(false);
                         const btnLive = document.getElementById('btn-terminate-live');
                         if (btnLive) btnLive.classList.add('hidden');
-                        document.getElementById('stat-worker').innerText = data.scan.status.toUpperCase();
+                        let displayStatus = data.scan.status.toUpperCase();
+                        if (displayStatus === 'COMPLETED_WITH_ERRORS') displayStatus = 'DONE (ERRORS)';
+                        document.getElementById('stat-worker').innerText = displayStatus;
 
                         let statusColor = 'text-emerald-400';
                         if (data.scan.status === 'failed') statusColor = 'text-red-400';
@@ -2157,7 +2198,9 @@
                             toggleScanButton(false);
                             const btnLive = document.getElementById('btn-terminate-live');
                             if (btnLive) btnLive.classList.add('hidden');
-                            document.getElementById('stat-worker').innerText = latestScan.status.toUpperCase();
+                            let displayStatusArchive = latestScan.status.toUpperCase();
+                            if (displayStatusArchive === 'COMPLETED_WITH_ERRORS') displayStatusArchive = 'DONE (ERRORS)';
+                            document.getElementById('stat-worker').innerText = displayStatusArchive;
                             document.getElementById('stat-worker').className = latestScan.status === 'completed' ? 'text-xl font-black text-emerald-400 uppercase tracking-widest leading-none mt-2' : 'text-xl font-black text-red-400 uppercase tracking-widest leading-none mt-2';
                             const emptyState = document.getElementById('empty-state');
                             if (emptyState) emptyState.innerHTML = `<div class="text-slate-400 text-[11px] font-bold uppercase tracking-widest bg-slate-850 border border-slate-700 shadow-xl px-8 py-3 rounded-xl flex items-center justify-center gap-3"><svg class="w-4 h-4 text-emerald-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg> Session ${latestScan.status}</div>`;

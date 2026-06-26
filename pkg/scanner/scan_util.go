@@ -6,13 +6,38 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/dongockien/web-security-scanner/pkg/errors"
 )
 
-// doRequestWithRetry thực hiện HTTP request với cơ chế retry an toàn.
-func doRequestWithRetry(ctx context.Context, client *http.Client, req *http.Request, limiter Limiter) (*http.Response, error) {
+type RetryMode int
+
+const (
+	RetryNone RetryMode = iota
+	RetryTransient
+	RetryRateLimited
+	RetryIdempotent
+	RetryBestEffort
+)
+
+type RetryPolicy struct {
+	Mode                 RetryMode
+	MaxAttempts          int
+	RetryableStatusCodes []int
+}
+
+// doRequestWithRetry thực hiện HTTP request với cơ chế retry an toàn, được kiểm soát bởi RetryPolicy.
+func doRequestWithRetry(ctx context.Context, client *http.Client, req *http.Request, limiter Limiter, policy RetryPolicy) (*http.Response, error) {
 	var resp *http.Response
 	var err error
-	maxRetries := 3
+	maxRetries := policy.MaxAttempts
+	if maxRetries <= 0 {
+		maxRetries = 1
+	}
+	if policy.Mode == RetryNone {
+		maxRetries = 1
+	}
+
 	backoff := 2 * time.Second
 	const maxBackoff = 30 * time.Second // [BẢN VÁ]: Giới hạn trần (Max Backoff)
 
@@ -31,12 +56,12 @@ func doRequestWithRetry(ctx context.Context, client *http.Client, req *http.Requ
 		if err == nil {
 			// Bị cản lại bởi Rate Limit (429) hoặc Server Quá tải (503)
 			if resp.StatusCode == 429 || resp.StatusCode == 503 {
-				
+
 				// [BẢN VÁ CRITICAL]: Xử lý kiệt sức (Exhaustion)
 				// Nếu đã retry đến lần cuối mà vẫn bị chặn, KHÔNG continue nữa.
 				if attempt == maxRetries {
 					// Trả về resp chứa mã 429 và một lỗi rõ ràng để tránh (nil, nil)
-					return resp, fmt.Errorf("server repeatedly returned %d, aborting after %d retries", resp.StatusCode, maxRetries)
+					return resp, errors.New(errors.ErrTypeRateLimit, fmt.Sprintf("server repeatedly returned %d", resp.StatusCode), nil)
 				}
 
 				resp.Body.Close()
@@ -50,7 +75,9 @@ func doRequestWithRetry(ctx context.Context, client *http.Client, req *http.Requ
 						// [BẢN VÁ]: Thử parse theo HTTP-Date (RFC 7231)
 						if t, parseErr := time.Parse(http.TimeFormat, retryAfter); parseErr == nil {
 							delay = time.Until(t)
-							if delay < 0 { delay = backoff } // Ngày trong quá khứ -> dùng backoff mặc định
+							if delay < 0 {
+								delay = backoff
+							} // Ngày trong quá khứ -> dùng backoff mặc định
 						}
 					}
 				}
@@ -85,8 +112,11 @@ func doRequestWithRetry(ctx context.Context, client *http.Client, req *http.Requ
 			break
 		}
 
+		// Calculate jittered exponential backoff for network errors
+		delay := time.Duration(attempt) * time.Second
+		jitter := time.Duration(float64(delay) * 0.2 * (0.5 - float64(time.Now().UnixNano()%1000)/1000.0))
 		select {
-		case <-time.After(time.Duration(attempt) * time.Second):
+		case <-time.After(delay + jitter):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -96,7 +126,15 @@ func doRequestWithRetry(ctx context.Context, client *http.Client, req *http.Requ
 			req.Body, _ = req.GetBody()
 		}
 	}
-	
+
+	// Wrap lỗi mạng
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, errors.New(errors.ErrTypeTimeout, "request timed out", err)
+		}
+		return nil, errors.New(errors.ErrTypeNetwork, "network error", err)
+	}
+
 	// Trả về nil kèm lỗi cuối cùng (Tránh Panic)
 	return nil, err
 }

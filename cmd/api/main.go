@@ -70,7 +70,7 @@ func main() {
 	}
 	defer producer.Close()
 	l.Info("Successfully connected to Kafka!")
-	
+
 	// [QUY CHUẨN: TỰ ĐỘNG KHỞI TẠO HẠ TẦNG CÓ KHÓA PHÂN TÁN]
 	// Sử dụng Redis Lock để đảm bảo dù chạy 10 con API thì chỉ 1 con được quyền khởi tạo Kafka
 	lockKey := "lock:kafka:bootstrap"
@@ -86,15 +86,15 @@ func main() {
 	} else {
 		l.Info("Một instance khác đang khởi tạo hạ tầng hoặc khóa vẫn còn hiệu lực, bỏ qua bước bootstrap.")
 	}
-	
+
 	// 5. Setup Clean Architecture layers
 	scanRepo := repository.NewScanRepository(db)
 	// outboxRepo := repository.NewOutboxRepository(db)
-	
+
 	// Khởi chạy Outbox Relay Daemon (Background Worker)
 	relayWorker := outbox.NewRelayWorker(scanRepo, producer)
 	go relayWorker.Run(context.Background())
-	
+
 	// --- [HỆ THỐNG TỰ PHỤC HỒI]: Dọn dẹp các phiên quét bị kẹt khi restart ---
 	if err := scanRepo.CleanupStaleScans(context.Background()); err != nil {
 		l.Error("Lỗi khi dọn dẹp phiên quét cũ", zap.Error(err))
@@ -107,7 +107,7 @@ func main() {
 	authService := service.NewAuthService(userRepo)
 	authHandler := handler.NewAuthHandler(authService, cfg)
 
-	vulnConsumer, err := kafka.NewConsumer([]string{cfg.KafkaBrokers}, cfg.KafkaApiVulnGroup)
+	vulnConsumer, err := kafka.NewConsumer([]string{cfg.KafkaBrokers}, cfg.KafkaAPIVulnGroup, nil)
 	if err != nil {
 		logger.Log.Fatal("Failed to init Kafka Consumer for API", zap.Error(err))
 	}

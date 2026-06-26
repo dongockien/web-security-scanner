@@ -19,7 +19,13 @@ type saramaConsumer struct {
 	client sarama.ConsumerGroup
 }
 
-func NewConsumer(brokers []string, groupID string) (Consumer, error) {
+type ConsumerOptions struct {
+	MaxProcessingTime time.Duration
+	FetchMax          int32
+	SessionTimeout    time.Duration
+}
+
+func NewConsumer(brokers []string, groupID string, opts *ConsumerOptions) (Consumer, error) {
 	config := sarama.NewConfig()
 	config.Version = sarama.V3_0_0_0
 	
@@ -30,21 +36,29 @@ func NewConsumer(brokers []string, groupID string) (Consumer, error) {
 	config.Consumer.Return.Errors = true
 	config.Consumer.Offsets.Initial = sarama.OffsetOldest
 	
-	// [BẢN VÁ KIẾN TRÚC PHÂN TÁN]: Nới lỏng Timeout tối đa để chống Rebalance khi Fuzzing nặng
-	// 1. Session Timeout: 45 giây để Kafka nhận diện Worker còn sống qua Heartbeat
+	// 1. Session Timeout
 	config.Consumer.Group.Session.Timeout = 45 * time.Second
-	// 2. Heartbeat Interval: 10 giây (Giữ kết nối liên tục với Broker)
+	if opts != nil && opts.SessionTimeout > 0 {
+		config.Consumer.Group.Session.Timeout = opts.SessionTimeout
+	}
+	
+	// 2. Heartbeat Interval
 	config.Consumer.Group.Heartbeat.Interval = 10 * time.Second
-	// 3. Rebalance Timeout: 60 giây
+	// 3. Rebalance Timeout
 	config.Consumer.Group.Rebalance.Timeout = 60 * time.Second
-	// 4. Max Processing Time: 10 PHÚT
-	// Do kiến trúc mới đã tách luồng Consumer và luồng Worker Pool, Ingestion Loop 
-	// sẽ xử lý rất nhanh. Nếu thực sự có lỗi kẹt Kafka, 10 phút là đủ để phát hiện.
+	
+	// 4. Max Processing Time
 	config.Consumer.MaxProcessingTime = 10 * time.Minute
+	if opts != nil && opts.MaxProcessingTime > 0 {
+		config.Consumer.MaxProcessingTime = opts.MaxProcessingTime
+	}
 
-	// Tối ưu hóa việc Fetch dữ liệu để bảo vệ RAM
+	// Tối ưu hóa việc Fetch dữ liệu
 	config.Consumer.Fetch.Default = 1024 * 1024      // 1MB
-	config.Consumer.Fetch.Max = 5 * 1024 * 1024      // Tối đa 5MB mỗi lần fetch
+	config.Consumer.Fetch.Max = 5 * 1024 * 1024      // 5MB
+	if opts != nil && opts.FetchMax > 0 {
+		config.Consumer.Fetch.Max = opts.FetchMax
+	}
 
 	// [BẢN VÁ TỐI ƯU LÂN CHUYỂN]: Chia đều 10 partition cho 4 Worker bằng RoundRobin
 	config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}

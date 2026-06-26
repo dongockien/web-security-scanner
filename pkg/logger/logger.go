@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"fmt"
 	"os"
 	"strings"
 
@@ -28,9 +29,17 @@ func InitLogger() {
 		encoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
 	}
 
+	// Đảm bảo thư mục logs tồn tại
+	if err := os.MkdirAll("logs", 0755); err != nil {
+		panic("Cannot create logs directory: " + err.Error())
+	}
+
 	// 2. Thiết lập Log Rotation (Ghi ra file)
+	// BẢN VÁ ENTERPRISE: Sử dụng PID để tránh xung đột khóa file (File Lock) trên Windows
+	// khi chạy nhiều Worker song song trên cùng một thư mục.
+	logFileName := fmt.Sprintf("logs/scanner-%d.log", os.Getpid())
 	fileWriter := zapcore.AddSync(&lumberjack.Logger{
-		Filename:   "scanner.log",
+		Filename:   logFileName,
 		MaxSize:    100,  // megabytes
 		MaxBackups: 10,   // số lượng file cũ tối đa
 		MaxAge:     30,   // số ngày giữ log tối đa
